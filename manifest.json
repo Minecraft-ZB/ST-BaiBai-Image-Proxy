@@ -3,10 +3,10 @@
   "loading_order": 5,
   "requires": [],
   "optional": [],
-  "js": "client/index.js?ver=2.0.0",
-  "css": "client/style.css?ver=2.0.0",
+  "js": "client/index.js?ver=2.1.0",
+  "css": "client/style.css?ver=2.1.0",
   "author": "Minecraft-ZB",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "homePage": "https://github.com/Minecraft-ZB/ST-BaiBai-Image-Proxy",
   "auto_update": false
 }

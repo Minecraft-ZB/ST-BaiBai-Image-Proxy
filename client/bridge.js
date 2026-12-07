@@ -1,3 +1,5 @@
+import { matchToolCallPluginSignature, unwrapToolCallResponse } from './toolcallUnwrap.js';
+
 export const PROXY_PREFIX = '/api/plugins/st-image-proxy';
 export const CHANNEL_ROUTE_PREFIX = `${PROXY_PREFIX}/c/`;
 
@@ -15,12 +17,18 @@ export const DEFAULT_CLIENT_PREFS = {
         isolateAuth: true,
         csrfAutoRetry: true,
     },
+    toolCallUnwrap: {
+        enabled: true,
+        baibaiImage: true,
+        baibaiBook: true,
+    },
 };
 
 export function mergeClientPrefs(raw) {
     const o = raw && typeof raw === 'object' ? raw : {};
     const tools = o.tools && typeof o.tools === 'object' ? o.tools : {};
     const features = o.features && typeof o.features === 'object' ? o.features : {};
+    const toolCallUnwrap = o.toolCallUnwrap && typeof o.toolCallUnwrap === 'object' ? o.toolCallUnwrap : {};
     return {
         masterEnabled: typeof o.masterEnabled === 'boolean' ? o.masterEnabled : DEFAULT_CLIENT_PREFS.masterEnabled,
         autoIntercept: typeof o.autoIntercept === 'boolean' ? o.autoIntercept : DEFAULT_CLIENT_PREFS.autoIntercept,
@@ -48,6 +56,20 @@ export function mergeClientPrefs(raw) {
                 typeof features.csrfAutoRetry === 'boolean'
                     ? features.csrfAutoRetry
                     : DEFAULT_CLIENT_PREFS.features.csrfAutoRetry,
+        },
+        toolCallUnwrap: {
+            enabled:
+                typeof toolCallUnwrap.enabled === 'boolean'
+                    ? toolCallUnwrap.enabled
+                    : DEFAULT_CLIENT_PREFS.toolCallUnwrap.enabled,
+            baibaiImage:
+                typeof toolCallUnwrap.baibaiImage === 'boolean'
+                    ? toolCallUnwrap.baibaiImage
+                    : DEFAULT_CLIENT_PREFS.toolCallUnwrap.baibaiImage,
+            baibaiBook:
+                typeof toolCallUnwrap.baibaiBook === 'boolean'
+                    ? toolCallUnwrap.baibaiBook
+                    : DEFAULT_CLIENT_PREFS.toolCallUnwrap.baibaiBook,
         },
     };
 }
@@ -205,6 +227,7 @@ export function createFetchBridge({
     getChannels,
     ensureServerHealthy,
     getContextHeaders,
+    onToolCallDebug,
 }) {
     async function fetchFreshCsrfToken() {
         try {
@@ -227,8 +250,22 @@ export function createFetchBridge({
     }
 
     return async function bridgedFetch(input, init) {
-        const rawUrl = extractUrl(input);
         const prefs = getPrefs();
+
+        // 1. Independent frontend compatibility: unwrap tool-calling preset responses for BaiBai-Image / BaiBai-Book.
+        if (prefs?.toolCallUnwrap?.enabled) {
+            const matchedSig = matchToolCallPluginSignature(input, init, {
+                includeBaiBaiImage: prefs.toolCallUnwrap.baibaiImage,
+                includeBaiBaiBook: prefs.toolCallUnwrap.baibaiBook,
+            });
+            if (matchedSig) {
+                const resp = await origFetch(input, init);
+                return unwrapToolCallResponse(resp, matchedSig, onToolCallDebug);
+            }
+        }
+
+        // 2. Multi-channel image generation backend proxy.
+        const rawUrl = extractUrl(input);
         const channels = getChannels();
         const resolved = resolveBridgeTarget(rawUrl, getOrigin(), prefs, channels);
 

@@ -662,3 +662,162 @@ test('end-to-end: HTTP CONNECT proxy tunnel + direct fallback + CSRF 403 single 
         await Promise.all([close(stServer), close(upstream)]);
     }
 });
+
+test('tool-call unwrap: unwraps OpenAI/Gemini/Claude JSON & SSE, closes <think>, respects switches & leaves main chat untouched', async () => {
+    const bbiBody = JSON.stringify({
+        messages: [{ role: 'system', content: '[COMPANION ILLUSTRATION METADATA MODE]' }],
+    });
+    const bbbBody = JSON.stringify({
+        messages: [{ role: 'system', content: '<nvwa_standalone_core>' }],
+    });
+    const mainChatBody = JSON.stringify({
+        messages: [{ role: 'user', content: 'Hello, just normal RP chat.' }],
+    });
+
+    // 1. OpenAI JSON with unclosed <think> prefix + reply_output tool_calls
+    let lastDebug = null;
+    const oaiBridge = createFetchBridge({
+        origFetch: async () =>
+            new Response(
+                JSON.stringify({
+                    id: 'cmpl-1',
+                    choices: [
+                        {
+                            index: 0,
+                            message: {
+                                role: 'assistant',
+                                content: '<think>checking framing...',
+                                tool_calls: [
+                                    { id: 'c0', function: { name: 'context', arguments: '{"query":"sync"}' } },
+                                    {
+                                        id: 'c1',
+                                        function: {
+                                            name: 'reply_output',
+                                            arguments: JSON.stringify({ content: '{"images":[{"position":"P1"}],"changes":[]}' }),
+                                        },
+                                    },
+                                ],
+                            },
+                            finish_reason: 'tool_calls',
+                        },
+                    ],
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+            ),
+        getOrigin: () => 'https://st.example.com',
+        // Works even when image proxy masterEnabled is false!
+        getPrefs: () => mergeClientPrefs({ masterEnabled: false, toolCallUnwrap: { enabled: true } }),
+        getChannels: () => [],
+        ensureServerHealthy: async () => false,
+        getContextHeaders: () => ({}),
+        onToolCallDebug: (d) => {
+            lastDebug = d;
+        },
+    });
+
+    const rOai = await oaiBridge('/api/backends/chat-completions/generate', { method: 'POST', body: bbiBody });
+    const dOai = await rOai.json();
+    assert.equal(dOai.choices[0].finish_reason, 'stop');
+    assert.equal(dOai.choices[0].message.tool_calls, undefined);
+    assert.equal(
+        dOai.choices[0].message.content,
+        '<think>checking framing...\n</think>\n{"images":[{"position":"P1"}],"changes":[]}',
+    );
+    assert.equal(lastDebug.unwrapped, true);
+    assert.equal(lastDebug.protocol, 'openai-json');
+    assert.deepEqual(lastDebug.tools, ['reply_output']);
+
+    // 2. Main chat (no BaiBai signature) passes through 100% untouched
+    const rMain = await oaiBridge('/api/backends/chat-completions/generate', { method: 'POST', body: mainChatBody });
+    const dMain = await rMain.json();
+    assert.equal(dMain.choices[0].finish_reason, 'tool_calls');
+    assert.ok(Array.isArray(dMain.choices[0].message.tool_calls));
+
+    // 3. Switch OFF or baibaiBook=false passes through untouched
+    const bookOffBridge = createFetchBridge({
+        origFetch: async () =>
+            new Response(
+                JSON.stringify({
+                    choices: [
+                        {
+                            index: 0,
+                            message: {
+                                role: 'assistant',
+                                content: '',
+                                tool_calls: [{ function: { name: 'mie_reply', arguments: '{"content":"book summary"}' } }],
+                            },
+                            finish_reason: 'tool_calls',
+                        },
+                    ],
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+            ),
+        getOrigin: () => 'https://st.example.com',
+        getPrefs: () => mergeClientPrefs({ toolCallUnwrap: { enabled: true, baibaiImage: true, baibaiBook: false } }),
+        getChannels: () => [],
+        ensureServerHealthy: async () => true,
+        getContextHeaders: () => ({}),
+    });
+    const rBookOff = await bookOffBridge('/api/backends/chat-completions/generate', { method: 'POST', body: bbbBody });
+    assert.equal((await rBookOff.json()).choices[0].finish_reason, 'tool_calls');
+
+    // 4. OpenAI SSE streaming with single \n delimiters
+    const sseBody = [
+        `data: ${JSON.stringify({ id: 's1', model: 'm1', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: 'mie_reply', arguments: '{"content":"' } }] }, finish_reason: null }] })}`,
+        `data: ${JSON.stringify({ id: 's1', model: 'm1', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '{\\"images\\":[]}"}' } }] }, finish_reason: 'tool_calls' }] })}`,
+        'data: [DONE]',
+    ].join('\n');
+
+    const sseBridge = createFetchBridge({
+        origFetch: async () =>
+            new Response(sseBody, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+        getOrigin: () => 'https://st.example.com',
+        getPrefs: () => mergeClientPrefs({ toolCallUnwrap: { enabled: true } }),
+        getChannels: () => [],
+        ensureServerHealthy: async () => true,
+        getContextHeaders: () => ({}),
+    });
+
+    const rSse = await sseBridge('/api/backends/chat-completions/generate', { method: 'POST', body: bbiBody });
+    const sseText = await rSse.text();
+    assert.ok(sseText.includes('"content":"{\\"images\\":[]}"'));
+    assert.ok(sseText.includes('"finish_reason":"stop"'));
+    assert.ok(sseText.includes('data: [DONE]'));
+
+    // 5. Gemini JSON functionCall + Claude JSON tool_use
+    const geminiBridge = createFetchBridge({
+        origFetch: async () =>
+            new Response(
+                JSON.stringify({
+                    candidates: [{ content: { parts: [{ functionCall: { name: 'reply_output', args: { content: 'gem-json' } } }] } }],
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+            ),
+        getOrigin: () => 'https://st.example.com',
+        getPrefs: () => mergeClientPrefs({ toolCallUnwrap: { enabled: true } }),
+        getChannels: () => [],
+        ensureServerHealthy: async () => true,
+        getContextHeaders: () => ({}),
+    });
+    const dGem = await (await geminiBridge('/api/backends/chat-completions/generate', { method: 'POST', body: bbiBody })).json();
+    assert.deepEqual(dGem.candidates[0].content.parts, [{ text: 'gem-json' }]);
+
+    const claudeBridge = createFetchBridge({
+        origFetch: async () =>
+            new Response(
+                JSON.stringify({
+                    stop_reason: 'tool_use',
+                    content: [{ type: 'tool_use', name: 'reply_output', input: { content: 'claude-json' } }],
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+            ),
+        getOrigin: () => 'https://st.example.com',
+        getPrefs: () => mergeClientPrefs({ toolCallUnwrap: { enabled: true } }),
+        getChannels: () => [],
+        ensureServerHealthy: async () => true,
+        getContextHeaders: () => ({}),
+    });
+    const dClaude = await (await claudeBridge('/api/backends/chat-completions/generate', { method: 'POST', body: bbiBody })).json();
+    assert.equal(dClaude.stop_reason, 'end_turn');
+    assert.deepEqual(dClaude.content, [{ type: 'text', text: 'claude-json' }]);
+});

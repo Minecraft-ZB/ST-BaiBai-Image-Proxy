@@ -75,6 +75,7 @@ function initBrowserPlugin() {
             channels: readJsonStorage(CHANNELS_CACHE_KEY, DEFAULT_FALLBACK_CHANNELS),
         },
         saving: false,
+        lastToolCallDebug: null,
     };
 
     let healthPromise = null;
@@ -258,6 +259,11 @@ function initBrowserPlugin() {
         getChannels: () => state.serverConfig.channels || [],
         ensureServerHealthy: () => checkServerHealth(false),
         getContextHeaders: () => getContext()?.getRequestHeaders?.(),
+        onToolCallDebug: (info) => {
+            state.lastToolCallDebug = info;
+            globalThis.__ST_IMAGE_PROXY_UNWRAP_DEBUG__ = info;
+            renderToolCallDebug();
+        },
     });
 
     installXhrBridge({
@@ -386,8 +392,43 @@ function initBrowserPlugin() {
         }
     }
 
+    function renderToolCallDebug() {
+        const el = document.getElementById('stip_toolcall_debug');
+        if (!el) return;
+        const d = state.lastToolCallDebug;
+        if (!d) {
+            el.textContent = '尚无解包记录（仅在柏宝绘/柏宝书发起对话请求时触发，主聊天 100% 放行）';
+            return;
+        }
+        const tools = Array.isArray(d.tools) && d.tools.length ? d.tools.join(', ') : '无工具调用';
+        el.textContent = `最近记录：${d.unwrapped ? '已解包' : '直通'} · ${d.protocol} · 工具: ${tools} · HTTP ${d.status}`;
+    }
+
     function renderPanel() {
         renderStatus();
+        renderToolCallDebug();
+
+        bindCheckbox(
+            'stip_toolcall_enabled',
+            () => state.prefs.toolCallUnwrap.enabled,
+            (v) => {
+                state.prefs.toolCallUnwrap.enabled = v;
+            },
+        );
+        bindCheckbox(
+            'stip_toolcall_bbi',
+            () => state.prefs.toolCallUnwrap.baibaiImage,
+            (v) => {
+                state.prefs.toolCallUnwrap.baibaiImage = v;
+            },
+        );
+        bindCheckbox(
+            'stip_toolcall_bbb',
+            () => state.prefs.toolCallUnwrap.baibaiBook,
+            (v) => {
+                state.prefs.toolCallUnwrap.baibaiBook = v;
+            },
+        );
 
         bindCheckbox(
             'stip_master_enabled',
@@ -521,7 +562,29 @@ function initBrowserPlugin() {
                     </div>
 
                     <div class="stip-section">
-                        <div class="stip-section-title">工具兼容开关</div>
+                        <div class="stip-section-title">工具调用类预设兼容（独立纯前端开关）</div>
+                        <div class="stip-switch-list">
+                            <label class="stip-switch-item">
+                                <input id="stip_toolcall_enabled" type="checkbox" />
+                                <span>
+                                    <b>启用工具调用破限响应解包（SPreset / 咩咩破限等）</b>
+                                    <small class="stip-switch-desc">自动把 OpenAI / Gemini / Claude 的 tool_calls / functionCall / tool_use 还原为纯正文，支持非流式与流式 SSE 及未闭合 &lt;think&gt; 自动补全；主聊天 100% 放行。开启后可移除酒馆助手里单独的解包桥接脚本。</small>
+                                </span>
+                            </label>
+                            <label class="stip-switch-item">
+                                <input id="stip_toolcall_bbi" type="checkbox" />
+                                <span>兼容 柏宝绘（ST-BaiBai-Image：预设/漫画/选段/重写）</span>
+                            </label>
+                            <label class="stip-switch-item">
+                                <input id="stip_toolcall_bbb" type="checkbox" />
+                                <span>兼容 柏宝书（ST-BaiBai-Book：NVWA 摘要/总结）</span>
+                            </label>
+                        </div>
+                        <small id="stip_toolcall_debug" class="stip-hint"></small>
+                    </div>
+
+                    <div class="stip-section">
+                        <div class="stip-section-title">生图扩展转发开关</div>
                         <div class="stip-switch-list">
                             <label class="stip-switch-item">
                                 <input id="stip_tool_baibai" type="checkbox" />
