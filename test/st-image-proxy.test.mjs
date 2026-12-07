@@ -1,0 +1,664 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import {
+    createFetchBridge,
+    DEFAULT_CLIENT_PREFS,
+    installXhrBridge,
+    mergeClientPrefs,
+    resolveBridgeTarget,
+} from '../client/bridge.js';
+import { createDefaultConfig, PLUGIN_ID } from '../server/config.mjs';
+import {
+    extractUpstreamAuth,
+    info,
+    registerRoutes,
+    resolveChannelTargetUrl,
+} from '../server/index.mjs';
+
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+/**
+ * Minimal Express-compatible harness simulating SillyTavern's global
+ * bodyParser.json() + multer().single('avatar') + parameterized routes.
+ */
+function createMiniStServer(pluginOptions) {
+    const routes = [];
+    const router = {
+        get(pattern, handler) {
+            routes.push({ method: 'GET', pattern, exact: true, handler });
+        },
+        put(pattern, handler) {
+            routes.push({ method: 'PUT', pattern, exact: true, handler });
+        },
+        post(pattern, handler) {
+            routes.push({ method: 'POST', pattern, exact: true, handler });
+        },
+        use(pattern, handler) {
+            routes.push({ method: null, pattern, exact: false, handler });
+        },
+    };
+
+    registerRoutes(router, { disablePersistence: true, ...pluginOptions });
+
+    function matchPattern(pattern, subUrl, exact) {
+        const qIndex = subUrl.indexOf('?');
+        const pathname = qIndex >= 0 ? subUrl.slice(0, qIndex) : subUrl;
+        const search = qIndex >= 0 ? subUrl.slice(qIndex) : '';
+
+        if (pattern.includes('/:')) {
+            const [prefix, paramName] = pattern.split('/:');
+            const fullPrefix = `${prefix}/`;
+            if (!pathname.startsWith(fullPrefix)) return null;
+            const after = pathname.slice(fullPrefix.length);
+            const slash = after.indexOf('/');
+            const paramVal = slash >= 0 ? after.slice(0, slash) : after;
+            const restPath = slash >= 0 ? after.slice(slash) : '/';
+            if (exact && slash >= 0) return null;
+            return { params: { [paramName]: paramVal }, restUrl: `${restPath}${search}` };
+        }
+
+        if (exact) {
+            return pathname === pattern ? { params: {}, restUrl: subUrl } : null;
+        }
+        if (pathname === pattern || pathname.startsWith(`${pattern}/`)) {
+            const rest = pathname.slice(pattern.length) || '/';
+            return { params: {}, restUrl: `${rest}${search}` };
+        }
+        return null;
+    }
+
+    const server = http.createServer(async (req, res) => {
+        res.status = (code) => {
+            res.statusCode = code;
+            return res;
+        };
+        res.json = (obj) => {
+            if (!res.headersSent) res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify(obj));
+            return res;
+        };
+
+        // Simulate SillyTavern's global multer().single('avatar') rejecting raw multipart/form-data.
+        const ct = String(req.headers['content-type'] || '');
+        if (ct.toLowerCase().startsWith('multipart/form-data')) {
+            res.statusCode = 500;
+            res.setHeader('Content-Type', 'text/html; charset=utf-8');
+            res.end('<!DOCTYPE html><pre>MulterError: Unexpected field</pre>');
+            return;
+        }
+
+        // Simulate SillyTavern's global bodyParser.json().
+        if (req.method !== 'GET' && req.method !== 'HEAD' && ct.includes('application/json')) {
+            const chunks = [];
+            for await (const chunk of req) chunks.push(chunk);
+            const text = Buffer.concat(chunks).toString('utf8');
+            req.body = text ? JSON.parse(text) : {};
+        } else {
+            req.body = {};
+        }
+
+        const basePrefix = `/api/plugins/${PLUGIN_ID}`;
+        if (!req.url?.startsWith(basePrefix)) {
+            res.status(404).json({ message: 'Not mounted' });
+            return;
+        }
+        const subUrl = req.url.slice(basePrefix.length) || '/';
+
+        for (const r of routes) {
+            if (r.method && r.method !== req.method) continue;
+            const matched = matchPattern(r.pattern, subUrl, r.exact);
+            if (matched) {
+                req.params = matched.params;
+                req.url = matched.restUrl;
+                await r.handler(req, res);
+                return;
+            }
+        }
+        res.status(404).json({ message: 'Route not found' });
+    });
+
+    return server;
+}
+
+function listen(server) {
+    return new Promise((resolve) => {
+        server.listen(0, '127.0.0.1', () => {
+            const addr = server.address();
+            resolve(`http://127.0.0.1:${addr.port}`);
+        });
+    });
+}
+
+function close(server) {
+    return new Promise((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+    });
+}
+
+test('dual-end repo manifests match SillyTavern UI extension and Server Plugin loaders', () => {
+    const manifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'manifest.json'), 'utf8'));
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
+
+    assert.ok(manifest.js.startsWith('client/index.js'));
+    assert.ok(manifest.css.startsWith('client/style.css'));
+    assert.equal(pkg.main, 'server/index.mjs');
+    assert.equal(pkg.type, 'module');
+    assert.equal(info.id, PLUGIN_ID);
+    assert.match(info.id, /^[a-z0-9_-]+$/);
+});
+
+test('resolveChannelTargetUrl preserves base paths, query strings, pathPrefixes, and blocks SSRF', () => {
+    const naiChannel = {
+        baseUrl: 'https://image.novelai.net',
+        pathPrefixes: ['/ai/', '/user/subscription'],
+    };
+    assert.equal(
+        resolveChannelTargetUrl(naiChannel, '/ai/generate-image')?.href,
+        'https://image.novelai.net/ai/generate-image',
+    );
+    assert.equal(resolveChannelTargetUrl(naiChannel, '/admin/secret'), null);
+    assert.equal(resolveChannelTargetUrl(naiChannel, '//evil.com/ai/generate-image'), null);
+    assert.equal(resolveChannelTargetUrl(naiChannel, '/../ai/generate-image'), null);
+    assert.equal(resolveChannelTargetUrl(naiChannel, '/ai/..\\secret'), null);
+
+    const relayChannel = {
+        baseUrl: 'https://relay.example.com/custom-prefix',
+        pathPrefixes: [],
+    };
+    assert.equal(
+        resolveChannelTargetUrl(relayChannel, '/ai/generate-image?mode=fast')?.href,
+        'https://relay.example.com/custom-prefix/ai/generate-image?mode=fast',
+    );
+});
+
+test('extractUpstreamAuth isolates API auth from SillyTavern Basic Auth', () => {
+    assert.equal(
+        extractUpstreamAuth({
+            authorization: 'Basic c3QtdXNlcjpwYXNz',
+            'x-stip-authorization': 'Bearer pst-secret',
+        }),
+        'Bearer pst-secret',
+    );
+    assert.equal(
+        extractUpstreamAuth({
+            authorization: 'Basic c3QtdXNlcjpwYXNz',
+            'x-nai-authorization': 'Bearer pst-legacy',
+        }),
+        'Bearer pst-legacy',
+    );
+    assert.equal(extractUpstreamAuth({ authorization: 'Bearer sk-openai' }), 'Bearer sk-openai');
+    assert.equal(extractUpstreamAuth({ authorization: 'Basic c3QtdXNlcjpwYXNz' }), '');
+});
+
+test('tool & feature switches accurately control URL resolution', () => {
+    const origin = 'https://st.example.com';
+    const channels = createDefaultConfig(false).channels.map((c) => ({ ...c, enabled: true }));
+
+    // Master switch OFF disables everything including explicit channel routes.
+    const masterOff = mergeClientPrefs({ masterEnabled: false });
+    assert.equal(resolveBridgeTarget('https://image.novelai.net/ai/generate-image', origin, masterOff, channels), null);
+    assert.equal(
+        resolveBridgeTarget('/api/plugins/st-image-proxy/c/nai-official/ai/generate-image', origin, masterOff, channels),
+        null,
+    );
+
+    // autoIntercept OFF still assists explicit manual relative URLs.
+    const manualOnly = mergeClientPrefs({ autoIntercept: false });
+    assert.equal(resolveBridgeTarget('https://image.novelai.net/ai/generate-image', origin, manualOnly, channels), null);
+    assert.deepEqual(
+        resolveBridgeTarget('/api/plugins/st-image-proxy/c/nai-official/ai/generate-image', origin, manualOnly, channels),
+        {
+            targetUrl: '/api/plugins/st-image-proxy/c/nai-official/ai/generate-image',
+            matched: true,
+            rewritten: false,
+            channelId: 'nai-official',
+        },
+    );
+
+    // chatu8 switch specifically gates api.novelai.net/user/subscription.
+    const chatu8On = mergeClientPrefs({ tools: { chatu8: true } });
+    const chatu8Off = mergeClientPrefs({ tools: { chatu8: false } });
+    assert.equal(
+        resolveBridgeTarget('https://api.novelai.net/user/subscription', origin, chatu8On, channels)?.targetUrl,
+        '/api/plugins/st-image-proxy/c/nai-official/user/subscription',
+    );
+    assert.equal(resolveBridgeTarget('https://api.novelai.net/user/subscription', origin, chatu8Off, channels), null);
+
+    // genericPlugins switch gates OpenAI/Gemini/WebUI while BaiBai-Image keeps ComfyUI/NAI.
+    const genericOff = mergeClientPrefs({ tools: { baibaiImage: true, chatu8: false, genericPlugins: false } });
+    assert.equal(
+        resolveBridgeTarget('https://api.openai.com/v1/images/generations', origin, genericOff, channels),
+        null,
+    );
+    assert.equal(
+        resolveBridgeTarget('http://127.0.0.1:8188/prompt', origin, genericOff, channels)?.targetUrl,
+        '/api/plugins/st-image-proxy/c/comfyui-local/prompt',
+    );
+
+    // OpenAI channel only intercepts /v1/images (not /v1/chat/completions).
+    const allOn = mergeClientPrefs(DEFAULT_CLIENT_PREFS);
+    assert.equal(
+        resolveBridgeTarget('https://api.openai.com/v1/images/generations', origin, allOn, channels)?.targetUrl,
+        '/api/plugins/st-image-proxy/c/openai-images/v1/images/generations',
+    );
+    assert.equal(resolveBridgeTarget('https://api.openai.com/v1/chat/completions', origin, allOn, channels), null);
+});
+
+test('end-to-end: multi-channel forwarding (NAI multipart, Gemini header+query, ComfyUI direct bypass, custom relay)', async () => {
+    const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x07, 0x08]);
+    const fakeZip = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x11, 0x22, 0x33, 0x44]);
+
+    const mockNai = http.createServer(async (req, res) => {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const body = Buffer.concat(chunks);
+        if (req.url === '/ai/generate-image') {
+            const ct = String(req.headers['content-type'] || '');
+            assert.match(ct, /^multipart\/form-data;\s*boundary=/i);
+            const parsed = await new Response(body, { headers: { 'content-type': ct } }).formData();
+            assert.deepEqual(Buffer.from(await parsed.get('director_ref_0').arrayBuffer()), fakePng);
+            assert.equal(req.headers.authorization, 'Bearer pst-nai-key');
+            res.writeHead(200, { 'Content-Type': 'application/x-zip-compressed', 'Retry-After': '5' });
+            res.end(fakeZip);
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+
+    const mockNaiSub = http.createServer((req, res) => {
+        if (req.url === '/user/subscription') {
+            assert.equal(req.headers.authorization, 'Bearer pst-nai-key');
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ tier: 3, active: true }));
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+
+    const mockGemini = http.createServer(async (req, res) => {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+            JSON.stringify({
+                url: req.url,
+                googKey: req.headers['x-goog-api-key'] || '',
+                body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+            }),
+        );
+    });
+
+    const mockComfy = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ comfyPath: req.url }));
+    });
+
+    const [naiOrigin, naiSubOrigin, geminiOrigin, comfyOrigin] = await Promise.all([
+        listen(mockNai),
+        listen(mockNaiSub),
+        listen(mockGemini),
+        listen(mockComfy),
+    ]);
+
+    // Deliberately point proxyUrl to a dead port:
+    // - routeMode:'direct' (ComfyUI) must bypass proxy completely without failing;
+    // - routeMode:'proxy' with fallbackDirect:true falls back to direct seamlessly.
+    const stServer = createMiniStServer({
+        inDocker: false,
+        initialConfig: {
+            proxyUrl: 'http://127.0.0.1:1',
+            fallbackDirect: true,
+            timeoutMs: 10_000,
+            channels: [
+                {
+                    id: 'nai-official',
+                    name: 'NAI 官方',
+                    category: 'nai',
+                    enabled: true,
+                    baseUrl: naiOrigin,
+                    matchUrls: [naiOrigin, 'https://api.novelai.net/user/subscription'],
+                    pathPrefixes: ['/ai/', '/user/subscription'],
+                    routeMode: 'proxy',
+                    subscriptionFallbackOrigin: naiSubOrigin,
+                },
+                {
+                    id: 'gemini-images',
+                    name: 'Gemini',
+                    category: 'gemini',
+                    enabled: true,
+                    baseUrl: geminiOrigin,
+                    matchUrls: [geminiOrigin],
+                    pathPrefixes: ['/v1beta/'],
+                    routeMode: 'proxy',
+                },
+                {
+                    id: 'comfyui-local',
+                    name: 'ComfyUI',
+                    category: 'comfyui',
+                    enabled: true,
+                    baseUrl: comfyOrigin,
+                    matchUrls: ['http://127.0.0.1:8188'],
+                    pathPrefixes: [],
+                    routeMode: 'direct',
+                },
+                {
+                    id: 'custom_relay',
+                    name: '自定义中转',
+                    category: 'custom',
+                    enabled: true,
+                    baseUrl: `${comfyOrigin}/sub-prefix`,
+                    matchUrls: [`${comfyOrigin}/sub-prefix`],
+                    pathPrefixes: [],
+                    routeMode: 'direct',
+                },
+            ],
+        },
+    });
+    const stOrigin = await listen(stServer);
+
+    try {
+        const cfgResp = await fetch(`${stOrigin}/api/plugins/${PLUGIN_ID}/config`);
+        const { config } = await cfgResp.json();
+
+        const bridgedFetch = createFetchBridge({
+            origFetch: (url, init) => {
+                const target = typeof url === 'string' && url.startsWith('/') ? `${stOrigin}${url}` : url;
+                return fetch(target, init);
+            },
+            getOrigin: () => stOrigin,
+            getPrefs: () => mergeClientPrefs(DEFAULT_CLIENT_PREFS),
+            getChannels: () => config.channels,
+            ensureServerHealthy: async () => true,
+            getContextHeaders: () => ({ 'X-CSRF-Token': 'tok-1' }),
+        });
+
+        // 1. NAI multipart Precise Reference
+        const form = new FormData();
+        form.append('director_ref_0', new Blob([fakePng], { type: 'image/png' }));
+        form.append('request', new Blob([JSON.stringify({ input: '1girl' })], { type: 'application/json' }));
+        const rNai = await bridgedFetch(`${naiOrigin}/ai/generate-image`, {
+            method: 'POST',
+            headers: { Authorization: 'Bearer pst-nai-key' },
+            body: form,
+        });
+        assert.equal(rNai.status, 200);
+        assert.deepEqual(Buffer.from(await rNai.arrayBuffer()), fakeZip);
+        assert.equal(rNai.headers.get('retry-after'), '5');
+
+        // 2. st-chatu8 direct subscription URL -> api.novelai.net/user/subscription
+        const rSub = await bridgedFetch('https://api.novelai.net/user/subscription', {
+            headers: { Authorization: 'Bearer pst-nai-key' },
+        });
+        assert.equal(rSub.status, 200);
+        assert.deepEqual(await rSub.json(), { tier: 3, active: true });
+
+        // 3. Gemini with x-goog-api-key + query string
+        const rGem = await bridgedFetch(`${geminiOrigin}/v1beta/models/imagen-3:predict?key=qkey`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': 'hdr-key' },
+            body: JSON.stringify({ prompt: 'sunset' }),
+        });
+        assert.equal(rGem.status, 200);
+        assert.deepEqual(await rGem.json(), {
+            url: '/v1beta/models/imagen-3:predict?key=qkey',
+            googKey: 'hdr-key',
+            body: { prompt: 'sunset' },
+        });
+
+        // 4. ComfyUI local direct rewrite (127.0.0.1:8188 -> mockComfy) with query string
+        const rComfy = await bridgedFetch('http://127.0.0.1:8188/view?filename=out.png&type=output');
+        assert.equal(rComfy.status, 200);
+        assert.deepEqual(await rComfy.json(), { comfyPath: '/view?filename=out.png&type=output' });
+
+        // 5. Custom relay with baseUrl subpath
+        const rRelay = await bridgedFetch(`${comfyOrigin}/sub-prefix/ai/generate-image`);
+        assert.equal(rRelay.status, 200);
+        assert.deepEqual(await rRelay.json(), { comfyPath: '/sub-prefix/ai/generate-image' });
+    } finally {
+        await Promise.all([close(stServer), close(mockNai), close(mockNaiSub), close(mockGemini), close(mockComfy)]);
+    }
+});
+
+test('end-to-end: live config PUT updates channels immediately and respects allowRemoteConfig=false', async () => {
+    const upstream = http.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('probe-ok');
+    });
+    const upstreamOrigin = await listen(upstream);
+
+    const editableServer = createMiniStServer({
+        initialConfig: {
+            proxyUrl: 'http://user:pass@127.0.0.1:7897',
+            fallbackDirect: true,
+            allowRemoteConfig: true,
+        },
+    });
+    const editableOrigin = await listen(editableServer);
+
+    const lockedServer = createMiniStServer({
+        initialConfig: {
+            proxyUrl: '',
+            allowRemoteConfig: false,
+        },
+    });
+    const lockedOrigin = await listen(lockedServer);
+
+    try {
+        // Masked proxyUrl in GET /config
+        const get1 = await (await fetch(`${editableOrigin}/api/plugins/${PLUGIN_ID}/config`)).json();
+        assert.equal(get1.config.proxyUrl, 'http://***:***@127.0.0.1:7897');
+
+        // Add custom channel via PUT /config and probe it immediately via POST /test/:id
+        const nextCfg = {
+            ...get1.config,
+            proxyUrl: '',
+            channels: [
+                ...get1.config.channels,
+                {
+                    id: 'custom_probe',
+                    name: 'Test Custom',
+                    category: 'custom',
+                    enabled: true,
+                    baseUrl: upstreamOrigin,
+                    matchUrls: [upstreamOrigin],
+                    pathPrefixes: [],
+                    routeMode: 'direct',
+                },
+            ],
+        };
+        const putResp = await fetch(`${editableOrigin}/api/plugins/${PLUGIN_ID}/config`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(nextCfg),
+        });
+        assert.equal(putResp.status, 200);
+
+        const probeResp = await fetch(`${editableOrigin}/api/plugins/${PLUGIN_ID}/test/custom_probe`, {
+            method: 'POST',
+        });
+        assert.equal(probeResp.status, 200);
+        const probeData = await probeResp.json();
+        assert.equal(probeData.ok, true);
+        assert.equal(probeData.via, 'direct');
+        assert.equal(probeData.status, 200);
+
+        // Locked server rejects remote PUT /config with 403
+        const lockedPut = await fetch(`${lockedOrigin}/api/plugins/${PLUGIN_ID}/config`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ proxyUrl: 'http://127.0.0.1:9999' }),
+        });
+        assert.equal(lockedPut.status, 403);
+    } finally {
+        await Promise.all([close(editableServer), close(lockedServer), close(upstream)]);
+    }
+});
+
+test('XHR bridge: respects xhrCompat toggle, rewrites URL, isolates Auth, and tunnels FormData', async () => {
+    const sentRecords = [];
+
+    class FakeXHR {
+        constructor() {
+            this.opened = null;
+            this.headers = {};
+            this.sentBody = null;
+        }
+        open(method, url, async = true) {
+            this.opened = { method, url, async };
+        }
+        setRequestHeader(name, value) {
+            this.headers[name] = value;
+        }
+        send(body) {
+            this.sentBody = body;
+            sentRecords.push({ opened: this.opened, headers: { ...this.headers }, body });
+        }
+        abort() {}
+    }
+
+    let xhrCompat = false;
+    const channels = createDefaultConfig(false).channels;
+    const restore = installXhrBridge({
+        XHRClass: FakeXHR,
+        getOrigin: () => 'https://st.example.com',
+        getPrefs: () => mergeClientPrefs({ tools: { xhrCompat } }),
+        getChannels: () => channels,
+        isServerHealthySync: () => true,
+        getContextHeaders: () => ({ 'X-CSRF-Token': 'xhr-csrf' }),
+    });
+
+    try {
+        // 1. xhrCompat OFF -> untouched
+        const x1 = new FakeXHR();
+        x1.open('POST', 'https://image.novelai.net/ai/generate-image');
+        x1.setRequestHeader('Authorization', 'Bearer pst-1');
+        x1.send('{}');
+        assert.equal(sentRecords[0].opened.url, 'https://image.novelai.net/ai/generate-image');
+        assert.equal(sentRecords[0].headers.Authorization, 'Bearer pst-1');
+        assert.equal(sentRecords[0].headers['X-CSRF-Token'], undefined);
+
+        // 2. xhrCompat ON -> rewritten, auth isolated, CSRF added, FormData serialized to ArrayBuffer
+        xhrCompat = true;
+        const x2 = new FakeXHR();
+        x2.open('POST', 'https://image.novelai.net/ai/generate-image', true);
+        x2.setRequestHeader('Authorization', 'Bearer pst-2');
+        const form = new FormData();
+        form.append('request', new Blob(['{"a":1}'], { type: 'application/json' }));
+        x2.send(form);
+
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(sentRecords.length, 2);
+        assert.equal(sentRecords[1].opened.url, '/api/plugins/st-image-proxy/c/nai-official/ai/generate-image');
+        assert.equal(sentRecords[1].headers.Authorization, undefined);
+        assert.equal(sentRecords[1].headers['X-STIP-Authorization'], 'Bearer pst-2');
+        assert.equal(sentRecords[1].headers['X-CSRF-Token'], 'xhr-csrf');
+        assert.equal(sentRecords[1].headers['Content-Type'], 'application/octet-stream');
+        assert.match(sentRecords[1].headers['X-STIP-Content-Type'], /^multipart\/form-data;\s*boundary=/i);
+        assert.ok(sentRecords[1].body instanceof ArrayBuffer);
+    } finally {
+        restore();
+    }
+});
+
+test('end-to-end: HTTP CONNECT proxy tunnel + direct fallback + CSRF 403 single retry', async () => {
+    const upstream = http.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('tunneled-ok');
+    });
+    const upstreamOrigin = await listen(upstream);
+
+    let connectHits = 0;
+    const proxyServer = http.createServer((_req, res) => {
+        res.writeHead(405);
+        res.end();
+    });
+    proxyServer.on('connect', (req, clientSocket, head) => {
+        connectHits += 1;
+        const [host, portStr] = req.url.split(':');
+        const targetSocket = net.connect(Number(portStr), host, () => {
+            clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+            if (head?.length) targetSocket.write(head);
+            targetSocket.pipe(clientSocket);
+            clientSocket.pipe(targetSocket);
+        });
+        targetSocket.on('error', () => clientSocket.destroy());
+        clientSocket.on('error', () => targetSocket.destroy());
+    });
+    const proxyOrigin = await listen(proxyServer);
+
+    const stServer = createMiniStServer({
+        initialConfig: {
+            proxyUrl: proxyOrigin,
+            fallbackDirect: true,
+            channels: [
+                {
+                    id: 'custom_t',
+                    name: 'Tunnel Test',
+                    category: 'custom',
+                    enabled: true,
+                    baseUrl: upstreamOrigin,
+                    matchUrls: [upstreamOrigin],
+                    pathPrefixes: [],
+                    routeMode: 'proxy',
+                },
+            ],
+        },
+    });
+    const stOrigin = await listen(stServer);
+
+    try {
+        const r1 = await fetch(`${stOrigin}/api/plugins/${PLUGIN_ID}/c/custom_t/ping`);
+        assert.equal(r1.status, 200);
+        assert.equal(await r1.text(), 'tunneled-ok');
+        assert.equal(connectHits, 1);
+
+        await close(proxyServer);
+        const r2 = await fetch(`${stOrigin}/api/plugins/${PLUGIN_ID}/c/custom_t/ping`);
+        assert.equal(r2.status, 200);
+        assert.equal(await r2.text(), 'tunneled-ok');
+
+        // Verify csrfAutoRetry switch ON vs OFF
+        let attempts = 0;
+        const mock403Fetch = async (url) => {
+            if (url === '/csrf-token') return new Response(JSON.stringify({ token: 'fresh-tok' }), { status: 200 });
+            attempts += 1;
+            return attempts === 1 ? new Response('csrf', { status: 403 }) : new Response('ok', { status: 200 });
+        };
+
+        const bridgeRetryOn = createFetchBridge({
+            origFetch: mock403Fetch,
+            getOrigin: () => stOrigin,
+            getPrefs: () => mergeClientPrefs({ features: { csrfAutoRetry: true } }),
+            getChannels: () => [],
+            ensureServerHealthy: async () => true,
+            getContextHeaders: () => ({ 'X-CSRF-Token': 'old-tok' }),
+        });
+        const retryRes = await bridgeRetryOn(`/api/plugins/${PLUGIN_ID}/c/custom_t/ping`, { method: 'POST', body: '{}' });
+        assert.equal(retryRes.status, 200);
+        assert.equal(attempts, 2);
+
+        attempts = 0;
+        const bridgeRetryOff = createFetchBridge({
+            origFetch: mock403Fetch,
+            getOrigin: () => stOrigin,
+            getPrefs: () => mergeClientPrefs({ features: { csrfAutoRetry: false } }),
+            getChannels: () => [],
+            ensureServerHealthy: async () => true,
+            getContextHeaders: () => ({ 'X-CSRF-Token': 'old-tok' }),
+        });
+        const noRetryRes = await bridgeRetryOff(`/api/plugins/${PLUGIN_ID}/c/custom_t/ping`, { method: 'POST', body: '{}' });
+        assert.equal(noRetryRes.status, 403);
+        assert.equal(attempts, 1);
+    } finally {
+        await Promise.all([close(stServer), close(upstream)]);
+    }
+});

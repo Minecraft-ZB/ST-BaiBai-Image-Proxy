@@ -1,0 +1,169 @@
+.stip-panel {
+  font-size: 0.92em;
+  line-height: 1.45;
+}
+
+.stip-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  border-radius: 6px;
+  background: rgba(127, 127, 127, 0.12);
+}
+
+.stip-status-text {
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.stip-status-ok {
+  color: #4ade80;
+}
+
+.stip-status-err {
+  color: #f87171;
+}
+
+.stip-section {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(127, 127, 127, 0.25);
+}
+
+.stip-section-title {
+  font-weight: 700;
+  margin-bottom: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.stip-hint {
+  display: block;
+  opacity: 0.78;
+  font-size: 0.86em;
+  margin: 4px 0 6px;
+}
+
+.stip-switch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.stip-switch-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.stip-switch-item input[type="checkbox"] {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+
+.stip-switch-desc {
+  display: block;
+  opacity: 0.72;
+  font-size: 0.84em;
+}
+
+.stip-field-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  flex-wrap: wrap;
+}
+
+.stip-field-row label {
+  min-width: 84px;
+  font-size: 0.9em;
+}
+
+.stip-field-row input[type="text"],
+.stip-field-row input[type="number"],
+.stip-field-row select {
+  flex: 1;
+  min-width: 140px;
+}
+
+.stip-channel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.stip-channel-card {
+  padding: 7px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(127, 127, 127, 0.25);
+  background: rgba(127, 127, 127, 0.06);
+}
+
+.stip-channel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.stip-channel-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.stip-channel-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.stip-btn-sm {
+  width: auto !important;
+  padding: 2px 8px !important;
+  font-size: 0.84em !important;
+  margin: 0 !important;
+}
+
+.stip-channel-meta {
+  margin-top: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.stip-channel-rel {
+  font-family: monospace;
+  font-size: 0.82em;
+  opacity: 0.8;
+  word-break: break-all;
+}
+
+.stip-add-form {
+  margin-top: 8px;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px dashed rgba(127, 127, 127, 0.4);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.stip-badge {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 0.78em;
+  background: rgba(127, 127, 127, 0.2);
+}

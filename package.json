@@ -1,0 +1,19 @@
+{
+  "name": "st-baibai-image-proxy",
+  "version": "2.0.0",
+  "description": "Multi-channel image generation backend proxy & compatibility bridge for SillyTavern (BaiBai-Image, st-chatu8, ComfyUI, WebUI, OpenAI, Gemini, Grok, custom endpoints).",
+  "type": "module",
+  "main": "server/index.mjs",
+  "homepage": "https://github.com/Minecraft-ZB/ST-BaiBai-Image-Proxy",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Minecraft-ZB/ST-BaiBai-Image-Proxy.git"
+  },
+  "scripts": {
+    "test": "node --test test/st-image-proxy.test.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT"
+}

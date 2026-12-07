@@ -1,0 +1,12 @@
+{
+  "display_name": "ST 通用生图转发代理 (ST-BaiBai-Image-Proxy)",
+  "loading_order": 5,
+  "requires": [],
+  "optional": [],
+  "js": "client/index.js?ver=2.0.0",
+  "css": "client/style.css?ver=2.0.0",
+  "author": "Minecraft-ZB",
+  "version": "2.0.0",
+  "homePage": "https://github.com/Minecraft-ZB/ST-BaiBai-Image-Proxy",
+  "auto_update": false
+}
