@@ -35,6 +35,9 @@ https://github.com/Minecraft-ZB/ST-BaiBai-Image-Proxy.git
 
 > ⚠️ **为什么不能只点「安装扩展」一步装完？**
 > SillyTavern 出于安全机制，禁止网页端直接安装运行在 Node.js 后端的 `plugins` 插件；因此**前端**在酒馆网页里一键安装，**后端**需要放到酒馆根目录的 **`plugins` 文件夹（注意末尾有复数 `s`！）** 并开启 `enableServerPlugins: true`。
+>
+> ⚠️ **关于 TT 酒馆（TauriTavern）兼容性**：
+> TT 酒馆的后端已从 Node.js 重写为 Rust（Tauri v2），官方不支持 SillyTavern 的 Node.js 服务端插件（`plugins/`），因此**多渠道生图后端转发功能不支持 TT 酒馆**。如果你只需要 **「工具调用类破限预设解包」**（纯前端功能），可直接在 TT 酒馆中仅安装前端扩展尝试使用。
 
 ---
 
