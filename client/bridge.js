@@ -1,4 +1,10 @@
-import { matchToolCallPluginSignature, unwrapToolCallResponse } from './toolcallUnwrap.js';
+import {
+    injectBaiBaiBookToolCall,
+    matchBaiBaiBookInjectTarget,
+    matchToolCallPluginSignature,
+    normalizeToolChoiceMode,
+    unwrapToolCallResponse,
+} from './toolcallUnwrap.js';
 
 export const PROXY_PREFIX = '/api/plugins/st-image-proxy';
 export const CHANNEL_ROUTE_PREFIX = `${PROXY_PREFIX}/c/`;
@@ -21,6 +27,8 @@ export const DEFAULT_CLIENT_PREFS = {
         enabled: true,
         baibaiImage: true,
         baibaiBook: true,
+        baibaiBookInject: false,
+        baibaiBookToolChoice: 'required',
     },
 };
 
@@ -70,6 +78,13 @@ export function mergeClientPrefs(raw) {
                 typeof toolCallUnwrap.baibaiBook === 'boolean'
                     ? toolCallUnwrap.baibaiBook
                     : DEFAULT_CLIENT_PREFS.toolCallUnwrap.baibaiBook,
+            baibaiBookInject:
+                typeof toolCallUnwrap.baibaiBookInject === 'boolean'
+                    ? toolCallUnwrap.baibaiBookInject
+                    : DEFAULT_CLIENT_PREFS.toolCallUnwrap.baibaiBookInject,
+            baibaiBookToolChoice: normalizeToolChoiceMode(
+                toolCallUnwrap.baibaiBookToolChoice ?? DEFAULT_CLIENT_PREFS.toolCallUnwrap.baibaiBookToolChoice,
+            ),
         },
     };
 }
@@ -252,8 +267,24 @@ export function createFetchBridge({
     return async function bridgedFetch(input, init) {
         const prefs = getPrefs();
 
-        // 1. Independent frontend compatibility: unwrap tool-calling preset responses for BaiBai-Image / BaiBai-Book.
+        // 1. Independent frontend compatibility:
+        //    - Optional active `reply_output` tool injection for BaiBai-Book (experimental, default OFF);
+        //    - Passive tool-call response unwrapping for BaiBai-Image / BaiBai-Book.
         if (prefs?.toolCallUnwrap?.enabled) {
+            if (prefs.toolCallUnwrap.baibaiBookInject) {
+                const injectSig = matchBaiBaiBookInjectTarget(input, init);
+                if (injectSig) {
+                    const result = injectBaiBaiBookToolCall(init, {
+                        toolChoiceMode: prefs.toolCallUnwrap.baibaiBookToolChoice,
+                    });
+                    const resp = await origFetch(input, result.init);
+                    return unwrapToolCallResponse(resp, injectSig, onToolCallDebug, {
+                        injected: result.injected,
+                        toolChoiceMode: result.injected ? result.toolChoiceMode : '',
+                    });
+                }
+            }
+
             const matchedSig = matchToolCallPluginSignature(input, init, {
                 includeBaiBaiImage: prefs.toolCallUnwrap.baibaiImage,
                 includeBaiBaiBook: prefs.toolCallUnwrap.baibaiBook,

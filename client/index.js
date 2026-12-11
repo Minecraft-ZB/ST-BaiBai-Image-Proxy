@@ -397,11 +397,33 @@ function initBrowserPlugin() {
         if (!el) return;
         const d = state.lastToolCallDebug;
         if (!d) {
-            el.textContent = '尚无解包记录（仅在柏宝绘/柏宝书发起对话请求时触发，主聊天 100% 放行）';
+            el.textContent = '尚无解包/注入记录（仅在柏宝绘/柏宝书发起对话请求时触发，主聊天 100% 放行）';
             return;
         }
         const tools = Array.isArray(d.tools) && d.tools.length ? d.tools.join(', ') : '无工具调用';
-        el.textContent = `最近记录：${d.unwrapped ? '已解包' : '直通'} · ${d.protocol} · 工具: ${tools} · HTTP ${d.status}`;
+        const outcome = d.unwrapped
+            ? '已解包'
+            : d.injected && d.status >= 400
+              ? '请求失败（中转不支持时请改用 auto）'
+              : '直通';
+        const prefix = d.injected ? `已注入(${d.toolChoiceMode || 'required'}) + ${outcome}` : outcome;
+        el.textContent = `最近记录：${prefix} · ${d.protocol} · 工具: ${tools} · HTTP ${d.status}`;
+    }
+
+    function syncToolCallControlStates() {
+        const enabled = Boolean(state.prefs.toolCallUnwrap.enabled);
+        const injectOn = Boolean(state.prefs.toolCallUnwrap.baibaiBookInject);
+        const bbiEl = document.getElementById('stip_toolcall_bbi');
+        const bbbEl = document.getElementById('stip_toolcall_bbb');
+        const injectEl = document.getElementById('stip_toolcall_bbb_inject');
+        const choiceEl = document.getElementById('stip_toolcall_bbb_choice');
+        if (bbiEl) bbiEl.disabled = !enabled;
+        if (bbbEl) bbbEl.disabled = !enabled;
+        if (injectEl) injectEl.disabled = !enabled;
+        if (choiceEl) {
+            choiceEl.value = state.prefs.toolCallUnwrap.baibaiBookToolChoice || 'required';
+            choiceEl.disabled = !enabled || !injectOn;
+        }
     }
 
     function renderPanel() {
@@ -413,6 +435,7 @@ function initBrowserPlugin() {
             () => state.prefs.toolCallUnwrap.enabled,
             (v) => {
                 state.prefs.toolCallUnwrap.enabled = v;
+                syncToolCallControlStates();
             },
         );
         bindCheckbox(
@@ -429,6 +452,23 @@ function initBrowserPlugin() {
                 state.prefs.toolCallUnwrap.baibaiBook = v;
             },
         );
+        bindCheckbox(
+            'stip_toolcall_bbb_inject',
+            () => state.prefs.toolCallUnwrap.baibaiBookInject,
+            (v) => {
+                state.prefs.toolCallUnwrap.baibaiBookInject = v;
+                syncToolCallControlStates();
+            },
+        );
+        const choiceSelect = document.getElementById('stip_toolcall_bbb_choice');
+        if (choiceSelect) {
+            choiceSelect.value = state.prefs.toolCallUnwrap.baibaiBookToolChoice || 'required';
+            choiceSelect.onchange = () => {
+                state.prefs.toolCallUnwrap.baibaiBookToolChoice = choiceSelect.value;
+                saveClientPrefs();
+            };
+        }
+        syncToolCallControlStates();
 
         bindCheckbox(
             'stip_master_enabled',
@@ -577,8 +617,26 @@ function initBrowserPlugin() {
                             </label>
                             <label class="stip-switch-item">
                                 <input id="stip_toolcall_bbb" type="checkbox" />
-                                <span>兼容 柏宝书（ST-BaiBai-Book：NVWA 摘要/总结）</span>
+                                <span>
+                                    兼容 柏宝书（ST-BaiBai-Book：响应解包兜底）
+                                    <small class="stip-switch-desc">若柏宝书请求返回了工具调用格式，自动解包回纯文本。</small>
+                                </span>
                             </label>
+                            <label class="stip-switch-item">
+                                <input id="stip_toolcall_bbb_inject" type="checkbox" />
+                                <span>
+                                    <b>柏宝书主动注入 reply_output 工具破限（实验性）</b>
+                                    <small class="stip-switch-desc">柏宝书本身没有预设模式且默认带 tool_choice: none。开启后会在柏宝书摘要/批量补摘/总结请求中主动注入单工具 reply_output 并自动解包，让副 API / 主 API 也能走工具破限（不影响柏宝绘、查询重写、连通测试与主聊天）。</small>
+                                </span>
+                            </label>
+                            <div class="stip-field-row stip-sub-row">
+                                <label for="stip_toolcall_bbb_choice">注入策略</label>
+                                <select id="stip_toolcall_bbb_choice" class="text_pole">
+                                    <option value="required">强制调用 (required，破限最强，推荐)</option>
+                                    <option value="auto">自动模式 (auto，遇到中转报错时选此项)</option>
+                                    <option value="function">指定函数名 (function: reply_output)</option>
+                                </select>
+                            </div>
                         </div>
                         <small id="stip_toolcall_debug" class="stip-hint"></small>
                     </div>

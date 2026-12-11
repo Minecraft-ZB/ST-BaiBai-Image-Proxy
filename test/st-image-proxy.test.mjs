@@ -821,3 +821,210 @@ test('tool-call unwrap: unwraps OpenAI/Gemini/Claude JSON & SSE, closes <think>,
     assert.equal(dClaude.stop_reason, 'end_turn');
     assert.deepEqual(dClaude.content, [{ type: 'text', text: 'claude-json' }]);
 });
+
+test('BaiBai-Book active reply_output injection: respects default OFF, supports required/auto/function, unwraps JSON & SSE, and never false-triggers', async () => {
+    assert.equal(DEFAULT_CLIENT_PREFS.toolCallUnwrap.baibaiBookInject, false);
+    assert.equal(DEFAULT_CLIENT_PREFS.toolCallUnwrap.baibaiBookToolChoice, 'required');
+
+    const makeBookSummaryBody = (extra = {}) =>
+        JSON.stringify({
+            chat_completion_source: 'openai',
+            model: 'claude-sonnet',
+            messages: [
+                { role: 'system', content: '自定义破限词（无 nvwa 标签）' },
+                { role: 'system', content: '你是严谨的剧情记忆整理员。' },
+                { role: 'user', content: '【主角】主角A 【角色】角色B\n正文内容' },
+                { role: 'system', content: '【输出前核查】\n【检查记录与最终结果输出协议】' },
+            ],
+            tool_choice: 'none',
+            ...extra,
+        });
+
+    const bookResummaryBody = JSON.stringify({
+        chat_completion_source: 'openai',
+        messages: [
+            { role: 'system', content: '你是剧情压缩助手。' },
+            { role: 'user', content: '【待融合的摘要】...' },
+            { role: 'system', content: '【压缩任务的事实整理与核查】\n【检查记录与最终结果输出协议】' },
+        ],
+        tool_choice: 'none',
+    });
+
+    // 1. Default OFF: request body must stay 100% untouched.
+    const capturedOff = [];
+    const offBridge = createFetchBridge({
+        origFetch: async (_url, init) => {
+            capturedOff.push(JSON.parse(init.body));
+            return new Response(
+                JSON.stringify({
+                    choices: [{ index: 0, message: { role: 'assistant', content: '{"summary":"ok"}' }, finish_reason: 'stop' }],
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+        },
+        getOrigin: () => 'https://st.example.com',
+        getPrefs: () => mergeClientPrefs(DEFAULT_CLIENT_PREFS),
+        getChannels: () => [],
+        ensureServerHealthy: async () => false,
+        getContextHeaders: () => ({}),
+    });
+
+    await offBridge('/api/backends/chat-completions/generate', { method: 'POST', body: makeBookSummaryBody() });
+    assert.equal(capturedOff[0].tool_choice, 'none');
+    assert.equal(capturedOff[0].tools, undefined);
+
+    // 2. Active ON (required / auto / function), even with passive baibaiBook=false -> injects + unwraps + closes </thinking>.
+    const debugEvents = [];
+    const capturedOn = [];
+    let mode = 'required';
+    const onBridge = createFetchBridge({
+        origFetch: async (_url, init) => {
+            const reqJson = JSON.parse(init.body);
+            capturedOn.push(reqJson);
+            if (reqJson.stream) {
+                const sse = [
+                    `data: ${JSON.stringify({ id: 'b1', model: 'm1', choices: [{ index: 0, delta: { content: '<thinking>核对楼层' }, finish_reason: null }] })}`,
+                    `data: ${JSON.stringify({ id: 'b1', model: 'm1', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: 'reply_output', arguments: '{"content":"{\\"summary\\":\\"流式摘要\\"}"}' } }] }, finish_reason: 'tool_calls' }] })}`,
+                    'data: [DONE]',
+                ].join('\n');
+                return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+            }
+            return new Response(
+                JSON.stringify({
+                    id: 'b0',
+                    choices: [
+                        {
+                            index: 0,
+                            message: {
+                                role: 'assistant',
+                                content: '<thinking>核查通过',
+                                tool_calls: [
+                                    {
+                                        id: 'call_1',
+                                        type: 'function',
+                                        function: {
+                                            name: 'reply_output',
+                                            arguments: JSON.stringify({ content: '{"summary":"单楼摘要"}' }),
+                                        },
+                                    },
+                                ],
+                            },
+                            finish_reason: 'tool_calls',
+                        },
+                    ],
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+        },
+        getOrigin: () => 'https://st.example.com',
+        getPrefs: () =>
+            mergeClientPrefs({
+                masterEnabled: false,
+                toolCallUnwrap: {
+                    enabled: true,
+                    baibaiBook: false, // passive off, active inject must STILL unwrap!
+                    baibaiBookInject: true,
+                    baibaiBookToolChoice: mode,
+                },
+            }),
+        getChannels: () => [],
+        ensureServerHealthy: async () => false,
+        getContextHeaders: () => ({}),
+        onToolCallDebug: (info) => {
+            debugEvents.push({ ...info });
+        },
+    });
+
+    const origInit = { method: 'POST', body: makeBookSummaryBody() };
+    const rReq = await onBridge('/api/backends/chat-completions/generate', origInit);
+    // Caller init was not mutated.
+    assert.equal(JSON.parse(origInit.body).tool_choice, 'none');
+    // Sent payload has reply_output tool + tool_choice:'required' + appended directive on last system msg.
+    assert.equal(capturedOn[0].tool_choice, 'required');
+    assert.equal(capturedOn[0].tools.length, 1);
+    assert.equal(capturedOn[0].tools[0].function.name, 'reply_output');
+    assert.equal(capturedOn[0].messages.length, 4);
+    assert.equal(capturedOn[0].messages[3].role, 'system');
+    assert.ok(capturedOn[0].messages[3].content.includes('【工具输出要求】'));
+    // Unwrapped JSON closes <thinking> with matching </thinking>!
+    const dReq = await rReq.json();
+    assert.equal(dReq.choices[0].finish_reason, 'stop');
+    assert.equal(dReq.choices[0].message.tool_calls, undefined);
+    assert.equal(dReq.choices[0].message.content, '<thinking>核查通过\n</thinking>\n{"summary":"单楼摘要"}');
+    const lastDbg = debugEvents.at(-1);
+    assert.equal(lastDbg.injected, true);
+    assert.equal(lastDbg.toolChoiceMode, 'required');
+    assert.equal(lastDbg.unwrapped, true);
+    assert.deepEqual(lastDbg.tools, ['reply_output']);
+
+    // auto mode + SSE streaming
+    mode = 'auto';
+    const rStream = await onBridge('/api/backends/chat-completions/generate', {
+        method: 'POST',
+        body: makeBookSummaryBody({ stream: true }),
+    });
+    assert.equal(capturedOn[1].tool_choice, 'auto');
+    const streamText = await rStream.text();
+    assert.ok(streamText.includes('</thinking>'));
+    assert.ok(streamText.includes('流式摘要'));
+    assert.equal(debugEvents.at(-1).injected, true);
+    assert.equal(debugEvents.at(-1).toolChoiceMode, 'auto');
+    assert.equal(debugEvents.at(-1).protocol, 'openai-sse');
+
+    // function mode + resummary
+    mode = 'function';
+    await onBridge('/api/backends/chat-completions/generate', { method: 'POST', body: bookResummaryBody });
+    assert.deepEqual(capturedOn[2].tool_choice, { type: 'function', function: { name: 'reply_output' } });
+
+    // 3. Strict exclusions: BaiBai-Image independent mode (shares <nvwa_standalone_core>!), connectivity test,
+    //    query rewrite, main RP chat with BaiBai-Book memory briefing, and existing tools must NOT be overwritten.
+    const nonInjectBodies = [
+        // BaiBai-Image independent mode sharing <nvwa_standalone_core>
+        JSON.stringify({
+            messages: [
+                { role: 'system', content: '<nvwa_standalone_core>...</nvwa_standalone_core>\n剧情画面规划与生图提示词编写员' },
+            ],
+            tool_choice: 'none',
+        }),
+        // BaiBai-Book connectivity test
+        JSON.stringify({
+            messages: [{ role: 'user', content: '回复"ok"两个字符即可。' }],
+            tool_choice: 'none',
+        }),
+        // BaiBai-Book vector query rewrite
+        JSON.stringify({
+            messages: [
+                { role: 'system', content: '<nvwa_standalone_core>...</nvwa_standalone_core>\n你是角色扮演续写场景中的上下文规划器。' },
+                { role: 'user', content: '记住你的任务: 严格按格式输出:一行INTENT加恰好5行Q' },
+            ],
+            tool_choice: 'none',
+        }),
+        // Main RP chat with BaiBai-Book injected memory briefing + ledger protocol
+        JSON.stringify({
+            messages: [
+                { role: 'system', content: '〔记忆系统私密简报｜仅你可见〕...\n【柏宝书旁注读取与正文分工】' },
+                { role: 'user', content: '继续剧情' },
+            ],
+        }),
+    ];
+
+    const startIdx = capturedOn.length;
+    for (const body of nonInjectBodies) {
+        await onBridge('/api/backends/chat-completions/generate', { method: 'POST', body });
+    }
+    for (let i = startIdx; i < capturedOn.length; i += 1) {
+        assert.equal(capturedOn[i].tools, undefined, `case ${i - startIdx} should not inject tools`);
+    }
+
+    // 4. Existing non-empty tools on a BaiBai-Book request must NOT be overwritten, while response still unwraps.
+    const existingTool = { type: 'function', function: { name: 'custom_tool', parameters: { type: 'object', properties: {} } } };
+    const rExisting = await onBridge('/api/backends/chat-completions/generate', {
+        method: 'POST',
+        body: makeBookSummaryBody({ tools: [existingTool], tool_choice: 'auto' }),
+    });
+    const sentExisting = capturedOn.at(-1);
+    assert.deepEqual(sentExisting.tools, [existingTool]);
+    assert.equal(sentExisting.tool_choice, 'auto');
+    assert.equal(debugEvents.at(-1).injected, false);
+    assert.equal((await rExisting.json()).choices[0].finish_reason, 'stop');
+});

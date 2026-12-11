@@ -94,6 +94,16 @@
   min-width: 140px;
 }
 
+.stip-sub-row {
+  padding-left: 22px;
+  margin-top: 2px;
+  margin-bottom: 2px;
+}
+
+.stip-sub-row label {
+  min-width: 68px;
+}
+
 .stip-channel-list {
   display: flex;
   flex-direction: column;

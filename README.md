@@ -14,7 +14,8 @@
   - **OpenAI / Google Gemini (Imagen) / xAI Grok**：内置渠道开关，保留 `Authorization`、`x-goog-api-key`、查询参数等。
   - **自定义生图渠道**：可在酒馆扩展面板里自由增删任意第三方 NAI 兼容站、反代站、远程 ComfyUI，逐条设置「走电脑代理 / 强制直连」并一键测试连通性。
 - **工具调用类破限预设兼容（独立纯前端开关，不装后端也能单用）**：
-  - 完整整合 **柏宝绘（ST-BaiBai-Image）/ 柏宝书（ST-BaiBai-Book）× 工具调用破限（SPreset / 咩咩破限等）响应解包**：自动将 OpenAI / Gemini / Claude 的 `tool_calls` / `functionCall` / `tool_use` 解包为纯正文，支持非流式与流式 SSE（含单换行 `\n`）以及未闭合 `<think>` 自动补全；主聊天 100% 放行，可在面板里分别开关总解包、柏宝绘与柏宝书，并实时查看最近一次解包诊断记录。
+  - **响应侧解包**：完整整合 **柏宝绘（ST-BaiBai-Image）/ 柏宝书（ST-BaiBai-Book）× 工具调用破限（SPreset / 咩咩破限等）响应解包**，自动将 OpenAI / Gemini / Claude 的 `tool_calls` / `functionCall` / `tool_use` 解包为纯正文，支持非流式与流式 SSE（含单换行 `\n`）以及未闭合 `<think>` / `<thinking>` 自动补全；主聊天 100% 放行。
+  - **柏宝书主动工具破限注入（实验性，默认关闭）**：针对柏宝书本身没有「预设模式」且默认带 `tool_choice: 'none'` 的特点，开启后可在柏宝书摘要 / 批量补摘 / 总结请求中主动注入单工具 `reply_output` 与可选 `tool_choice`（`required` / `auto` / `function`）并自动解包返回，让柏宝书副 API / 主 API 也能走工具调用破限，且不影响柏宝绘、查询重写、连通性测试与主聊天。
 - **生图扩展转发与底层兼容独立开关**：
   - **扩展转发开关**：柏宝绘（`ST-BaiBai-Image`）、智绘姬（`st-chatu8`）、其他第三方生图插件 / 酒馆助手脚本、老插件 `XHR / jQuery $.ajax` 拦截兼容。
   - **底层特性**：总开关、自动接管开关、Multipart 防酒馆全局 `multer` 500 隧道、酒馆 Basic Auth 认证隔离、移动端 CSRF 过期 403 自动刷新重试。
@@ -137,7 +138,7 @@ https://github.com/Minecraft-ZB/ST-BaiBai-Image-Proxy.git
 
 1. 查看酒馆启动日志，出现类似下面这行说明服务端已就绪：
    ```text
-   [st-image-proxy] Ready v2.0.0 at /api/plugins/st-image-proxy (...)
+   [st-image-proxy] Ready v2.2.0 at /api/plugins/st-image-proxy (...)
    ```
 2. 刷新酒馆网页（电脑和手机都刷新一次），打开顶部 **扩展 → ST 通用生图转发代理 (ST-BaiBai-Image-Proxy)**。
 3. 顶部显示绿色 **`后端已连接`** 即安装成功！
@@ -174,12 +175,15 @@ https://github.com/Minecraft-ZB/ST-BaiBai-Image-Proxy.git
 
 ### 4. 工具调用类预设兼容开关（SPreset / 咩咩破限等）
 
-- **纯前端生效**：即使你**只安装了前端扩展、未安装后端插件**（或关闭了生图转发总开关），该开关依然可以独立运行，开启后可直接移除酒馆助手里单独的「工具调用破限解包桥接」脚本。
-- **三项细粒度开关**：
+- **纯前端生效**：即使你**只安装了前端扩展、未安装后端插件**（或关闭了生图转发总开关），该区域开关依然可以独立运行，开启后可直接移除酒馆助手里单独的「工具调用破限解包桥接」脚本。
+- **开关说明**：
   - **启用工具调用破限响应解包**：总开关；
-  - **兼容柏宝绘**：匹配柏宝绘预设模式、漫画、选段、重写请求特征；
-  - **兼容柏宝书**：匹配柏宝书 NVWA 摘要/总结请求特征；
-  - 面板下方会实时显示最近一次触发的解包协议、工具名与状态，方便排查（不含聊天敏感正文）。
+  - **兼容柏宝绘**：匹配柏宝绘预设模式、漫画、选段、重写请求特征，解包返回的工具调用内容；
+  - **兼容柏宝书（响应解包兜底）**：若柏宝书请求返回了工具调用格式，自动解包回纯文本；
+  - **柏宝书主动注入 `reply_output` 工具破限（实验性，默认关闭）**：由于柏宝书目前只支持自带提示词走副 API / 主 API（没有柏宝绘那种「预设模式」且副 API 请求体默认带 `tool_choice: 'none'`），勾选本项后，本插件会在柏宝书发起**单楼摘要 / 批量补摘 / 自动或手动总结**时，自动移除 `tool_choice: 'none'`、注入单工具 `reply_output` 并追加简短工具输出要求，再于返回侧自动解包还原为柏宝书所需的 `<thinking> + JSON` 文本。
+    - **注入策略（`tool_choice`）**：默认 `required`（破限强制力最强）；若所用模型或中转站不支持 `tool_choice=required` 而报 400 错误，请切换为 **`auto`**（或尝试 `function`）。
+    - **安全隔离**：严格按柏宝书专属核查协议特征匹配，不会误触柏宝绘独立模式、主聊天、柏宝书连通性测试或向量查询重写，也不会覆盖已有非空 `tools`。
+  - 面板下方会实时显示最近一次触发的注入/解包协议、工具名与 HTTP 状态，方便排查（不含聊天敏感正文）。
 
 ### 5. 生图扩展转发与底层开关说明
 
@@ -209,6 +213,7 @@ https://github.com/Minecraft-ZB/ST-BaiBai-Image-Proxy.git
 | Docker 里点「测试」报 `ECONNREFUSED 127.0.0.1` | 容器内的 `127.0.0.1` 是容器自身而非宿主机，请改为 `http://host.docker.internal:端口`（或把代理留空走 TUN）。 |
 | 精准参考或传图报 `500 Internal Server Error` | 确保本插件的 **「Multipart 隧道」** 开关已打开，并刷新页面确保前端已加载最新版本。 |
 | 电脑能用 ComfyUI，但 Docker 测不通 `host.docker.internal:8188` | 在 ComfyUI 启动参数中加上 `--listen 0.0.0.0`，并检查系统防火墙是否放行 `8188` 端口。 |
+| 开启「柏宝书主动注入 `reply_output`」后摘要报 400 或中转不支持 `tool_choice` | 在本插件面板把 **注入策略** 从 `required` 改选为 **`auto`**；若所用副 API 模型本身不支持工具调用（Function Calling），关闭该实验性开关即可恢复原样。 |
 
 ---
 

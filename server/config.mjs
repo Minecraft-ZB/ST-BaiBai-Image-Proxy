@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const PLUGIN_ID = 'st-image-proxy';
-export const PLUGIN_VERSION = '2.1.0';
+export const PLUGIN_VERSION = '2.2.0';
 export const DEFAULT_TIMEOUT_MS = 180_000;
 export const MAX_CHANNELS = 40;
 
