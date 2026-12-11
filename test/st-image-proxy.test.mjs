@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import {
     createFetchBridge,
     DEFAULT_CLIENT_PREFS,
+    installManagedFetchBridge,
     installXhrBridge,
     mergeClientPrefs,
     resolveBridgeTarget,
@@ -1026,5 +1027,202 @@ test('BaiBai-Book active reply_output injection: respects default OFF, supports 
     assert.deepEqual(sentExisting.tools, [existingTool]);
     assert.equal(sentExisting.tool_choice, 'auto');
     assert.equal(debugEvents.at(-1).injected, false);
+    assert.equal(debugEvents.at(-1).skipReason, 'tools-already-present');
     assert.equal((await rExisting.json()).choices[0].finish_reason, 'stop');
+});
+
+test('regressions: <bbi_image> coexistence, legacy BaiBai-Book v1.2 prefill strip, Request input, HTTP 200 upstream error, and TauriTavern late fetch re-patch', async () => {
+    // 1. Coexistence with BaiBai-Image (<bbi_image> in worldbook/chat) & legacy v1.2.x trailing <thinking> prefill
+    const captured = [];
+    const debugEvents = [];
+    let nextResp = null;
+
+    const bridge = createFetchBridge({
+        origFetch: async (_url, init) => {
+            captured.push(JSON.parse(init.body));
+            return nextResp();
+        },
+        getOrigin: () => 'https://st.example.com',
+        getPrefs: () =>
+            mergeClientPrefs({
+                masterEnabled: false,
+                toolCallUnwrap: { enabled: true, baibaiBookInject: true, baibaiBookToolChoice: 'required' },
+            }),
+        getChannels: () => [],
+        ensureServerHealthy: async () => false,
+        getContextHeaders: () => ({}),
+        onToolCallDebug: (d) => debugEvents.push({ ...d }),
+    });
+
+    const bookWithBbiTagAndLegacyPrefill = JSON.stringify({
+        chat_completion_source: 'openai',
+        messages: [
+            { role: 'system', content: '<sanctuary_override_directive>' },
+            { role: 'system', content: '【世界设定（背景资料）】\n条目提到 <bbi_image> 标签与 [NovelAI 4.5/V5 Prompt Specification] 说明' },
+            { role: 'system', content: '你是严谨的剧情记忆整理员。' },
+            { role: 'user', content: '【主角】主角A\n正文含 <bbi_image>残留</bbi_image>' },
+            { role: 'system', content: '【输出前思考】\n1. 核对事实' },
+            { role: 'assistant', content: '<thinking>\n' },
+        ],
+        tool_choice: 'none',
+    });
+
+    nextResp = () =>
+        new Response(
+            JSON.stringify({
+                choices: [
+                    {
+                        index: 0,
+                        message: {
+                            role: 'assistant',
+                            content: '',
+                            tool_calls: [
+                                {
+                                    id: 'call_legacy',
+                                    function: {
+                                        name: 'submit_story_output',
+                                        arguments: JSON.stringify({ content: '{"summary":"共存与旧版兼容通过"}' }),
+                                    },
+                                },
+                            ],
+                        },
+                        finish_reason: 'tool_calls',
+                    },
+                ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+
+    const r1 = await bridge('/api/backends/chat-completions/generate', {
+        method: 'POST',
+        body: bookWithBbiTagAndLegacyPrefill,
+    });
+    assert.equal(captured[0].tools.length, 1);
+    assert.equal(captured[0].tools[0].function.name, 'reply_output');
+    assert.equal(captured[0].tool_choice, 'required');
+    // Trailing assistant <thinking> prefill MUST be stripped, directive appended to last system message.
+    assert.equal(captured[0].messages.length, 5);
+    assert.equal(captured[0].messages[4].role, 'system');
+    assert.ok(captured[0].messages[4].content.includes('【工具输出要求】'));
+    // Proxy-renamed tool (e.g. submit_story_output) still unwraps cleanly!
+    const d1 = await r1.json();
+    assert.equal(d1.choices[0].message.content, '{"summary":"共存与旧版兼容通过"}');
+    assert.equal(debugEvents.at(-1).injected, true);
+    assert.equal(debugEvents.at(-1).unwrapped, true);
+    assert.deepEqual(debugEvents.at(-1).tools, ['submit_story_output']);
+
+    // 2. Request-object input + HTTP 200 wrapped upstream { error } diagnostics
+    nextResp = () =>
+        new Response(
+            JSON.stringify({ error: { message: 'unsupported tool_choice=required' } }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+    const reqObj = new Request('https://st.example.com/api/backends/chat-completions/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            messages: [
+                { role: 'system', content: '你是严谨的剧情记忆整理员。' },
+                { role: 'user', content: '【主角】A' },
+                { role: 'system', content: '【输出前核查】\n【检查记录与最终结果输出协议】' },
+            ],
+            tool_choice: 'none',
+        }),
+    });
+    const r2 = await bridge(reqObj);
+    assert.equal(captured[1].tools[0].function.name, 'reply_output');
+    assert.equal((await r2.json()).error.message, 'unsupported tool_choice=required');
+    assert.equal(debugEvents.at(-1).upstreamError, 'unsupported tool_choice=required');
+
+    // 3. TauriTavern late `interceptors.patchFetch()` simulation via installManagedFetchBridge
+    let rustDirectHits = 0;
+    let rustReceivedBody = null;
+    let externalNativeHits = 0;
+    let bridgeRunCount = 0;
+
+    const fakeWindow = {
+        fetch: async (url) => {
+            externalNativeHits += 1;
+            return new Response(`native:${url}`, { status: 200 });
+        },
+    };
+
+    const manager = installManagedFetchBridge(fakeWindow, (downstream) => {
+        const inner = createFetchBridge({
+            origFetch: downstream,
+            getOrigin: () => 'http://tauri.localhost',
+            getPrefs: () =>
+                mergeClientPrefs({
+                    masterEnabled: false,
+                    toolCallUnwrap: { enabled: true, baibaiBookInject: true, baibaiBookToolChoice: 'required' },
+                }),
+            getChannels: () => [],
+            ensureServerHealthy: async () => false,
+            getContextHeaders: () => ({}),
+        });
+        return async (input, init) => {
+            bridgeRunCount += 1;
+            return inner(input, init);
+        };
+    });
+
+    assert.equal(manager.isOnTop(), true);
+    assert.equal(manager.getGeneration(), 1);
+
+    // Simulate TauriTavern's `initializeTauriIntegration` re-wrapping `window.fetch` on top of gen 1:
+    // TT short-circuits `/api/*` directly to Rust (skipping delegateFetch!) and delegates non-`/api/*` back to delegateFetch.
+    const ttDelegate = fakeWindow.fetch;
+    fakeWindow.fetch = async (input, init) => {
+        const u = typeof input === 'string' ? input : input?.url || '';
+        if (u.includes('/api/backends/chat-completions/generate')) {
+            rustDirectHits += 1;
+            rustReceivedBody = JSON.parse(init.body);
+            return new Response(
+                JSON.stringify({
+                    choices: [
+                        {
+                            index: 0,
+                            message: {
+                                role: 'assistant',
+                                content: '',
+                                tool_calls: [{ function: { name: 'reply_output', arguments: '{"content":"tt-unwrapped"}' } }],
+                            },
+                            finish_reason: 'tool_calls',
+                        },
+                    ],
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+        }
+        return ttDelegate(input, init);
+    };
+
+    assert.equal(manager.isOnTop(), false);
+    // Re-pin on top after TT ready!
+    assert.equal(manager.ensureOnTop(), true);
+    assert.equal(manager.isOnTop(), true);
+    assert.equal(manager.getGeneration(), 2);
+
+    const ttResp = await fakeWindow.fetch('/api/backends/chat-completions/generate', {
+        method: 'POST',
+        body: JSON.stringify({
+            messages: [
+                { role: 'system', content: '你是严谨的剧情记忆整理员。' },
+                { role: 'user', content: '【主角】A' },
+                { role: 'system', content: '【输出前核查】' },
+            ],
+            tool_choice: 'none',
+        }),
+    });
+    assert.equal(rustDirectHits, 1);
+    assert.equal(bridgeRunCount, 1);
+    assert.equal(rustReceivedBody.tools[0].function.name, 'reply_output');
+    assert.equal(rustReceivedBody.tool_choice, 'required');
+    assert.equal((await ttResp.json()).choices[0].message.content, 'tt-unwrapped');
+
+    // External URL flows gen 2 -> TT -> gen 1 (superseded passthrough!) -> native fetch: bridgeRunCount must only increment by 1!
+    const extResp = await fakeWindow.fetch('https://example.com/ping');
+    assert.equal(await extResp.text(), 'native:https://example.com/ping');
+    assert.equal(externalNativeHits, 1);
+    assert.equal(bridgeRunCount, 2);
 });

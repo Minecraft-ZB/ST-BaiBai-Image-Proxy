@@ -2,6 +2,7 @@ import {
     CHANNEL_ROUTE_PREFIX,
     createFetchBridge,
     DEFAULT_CLIENT_PREFS,
+    installManagedFetchBridge,
     installXhrBridge,
     mergeClientPrefs,
     PROXY_PREFIX,
@@ -59,7 +60,14 @@ function initBrowserPlugin() {
     if (globalThis.__ST_IMAGE_PROXY_INSTALLED__) return;
     globalThis.__ST_IMAGE_PROXY_INSTALLED__ = true;
 
+    const isTauriTavern = () => Boolean(globalThis.__TAURITAVERN__ || globalThis.__TAURITAVERN_MAIN_READY__);
+    const rawFetch = (url, init) => {
+        const fn = fetchManager?.getDownstream?.() || origFetch;
+        return fn(url, init);
+    };
+
     const origFetch = globalThis.fetch.bind(globalThis);
+    let fetchManager = null;
 
     const state = {
         prefs: mergeClientPrefs(readJsonStorage(PREFS_STORAGE_KEY, DEFAULT_CLIENT_PREFS)),
@@ -94,16 +102,16 @@ function initBrowserPlugin() {
 
     async function stApiFetch(url, init = {}) {
         const headers = getStHeaders(init.headers || {});
-        let resp = await origFetch(url, { ...init, credentials: 'same-origin', headers });
+        let resp = await rawFetch(url, { ...init, credentials: 'same-origin', headers });
         if (resp.status === 403) {
-            const tokResp = await origFetch('/csrf-token', { method: 'GET', credentials: 'same-origin' }).catch(
+            const tokResp = await rawFetch('/csrf-token', { method: 'GET', credentials: 'same-origin' }).catch(
                 () => null,
             );
             const tokData = tokResp?.ok ? await tokResp.json().catch(() => null) : null;
             if (typeof tokData?.token === 'string' && tokData.token) {
                 const retryHeaders = new Headers(headers);
                 retryHeaders.set('X-CSRF-Token', tokData.token);
-                resp = await origFetch(url, { ...init, credentials: 'same-origin', headers: retryHeaders });
+                resp = await rawFetch(url, { ...init, credentials: 'same-origin', headers: retryHeaders });
             }
         }
         return resp;
@@ -143,7 +151,7 @@ function initBrowserPlugin() {
 
     async function loadServerConfig() {
         try {
-            const resp = await origFetch(CONFIG_URL, {
+            const resp = await rawFetch(CONFIG_URL, {
                 method: 'GET',
                 credentials: 'same-origin',
                 cache: 'no-store',
@@ -169,20 +177,24 @@ function initBrowserPlugin() {
 
         healthPromise = (async () => {
             try {
-                const resp = await origFetch(HEALTH_URL, {
+                const resp = await rawFetch(HEALTH_URL, {
                     method: 'GET',
                     credentials: 'same-origin',
                     cache: 'no-store',
                 });
                 if (!resp.ok) {
                     state.serverStatus = 'unavailable';
-                    state.serverDetail = `后端未就绪 (HTTP ${resp.status})：请确认 plugins/ 已安装服务端插件并开启 enableServerPlugins: true`;
+                    state.serverDetail = isTauriTavern()
+                        ? '检测到 TT 酒馆（纯前端模式）：生图后端转发不可用，下方「工具调用类预设兼容 / 柏宝书主动注入」可独立运行'
+                        : `后端未就绪 (HTTP ${resp.status})：请确认 plugins/ 已安装服务端插件并开启 enableServerPlugins: true`;
                     return false;
                 }
                 const data = await resp.json().catch(() => null);
                 if (!data?.ok) {
                     state.serverStatus = 'unavailable';
-                    state.serverDetail = '后端响应异常，请检查 plugins/ST-BaiBai-Image-Proxy';
+                    state.serverDetail = isTauriTavern()
+                        ? '检测到 TT 酒馆（纯前端模式）：生图后端转发不可用，下方「工具调用类预设兼容 / 柏宝书主动注入」可独立运行'
+                        : '后端响应异常，请检查 plugins/ST-BaiBai-Image-Proxy';
                     return false;
                 }
                 state.inDocker = Boolean(data.inDocker);
@@ -197,7 +209,9 @@ function initBrowserPlugin() {
                 return true;
             } catch {
                 state.serverStatus = 'unavailable';
-                state.serverDetail = '无法连接服务端插件，请确认已重启酒馆';
+                state.serverDetail = isTauriTavern()
+                    ? '检测到 TT 酒馆（纯前端模式）：生图后端转发不可用，下方「工具调用类预设兼容 / 柏宝书主动注入」可独立运行'
+                    : '无法连接服务端插件，请确认已重启酒馆';
                 return false;
             } finally {
                 renderPanel();
@@ -251,20 +265,34 @@ function initBrowserPlugin() {
         }
     }
 
-    // Install fetch & optional XHR bridges immediately.
-    globalThis.fetch = createFetchBridge({
-        origFetch,
-        getOrigin: () => globalThis.location.origin,
-        getPrefs: () => state.prefs,
-        getChannels: () => state.serverConfig.channels || [],
-        ensureServerHealthy: () => checkServerHealth(false),
-        getContextHeaders: () => getContext()?.getRequestHeaders?.(),
-        onToolCallDebug: (info) => {
-            state.lastToolCallDebug = info;
-            globalThis.__ST_IMAGE_PROXY_UNWRAP_DEBUG__ = info;
+    // Install generation-guarded fetch bridge so late host re-patching (e.g. TauriTavern's initializeTauriIntegration)
+    // can never bypass our /api/backends/chat-completions/generate interceptor.
+    fetchManager = installManagedFetchBridge(globalThis, (downstream) =>
+        createFetchBridge({
+            origFetch: downstream,
+            getOrigin: () => globalThis.location.origin,
+            getPrefs: () => state.prefs,
+            getChannels: () => state.serverConfig.channels || [],
+            ensureServerHealthy: () => checkServerHealth(false),
+            getContextHeaders: () => getContext()?.getRequestHeaders?.(),
+            onToolCallDebug: (info) => {
+                state.lastToolCallDebug = info;
+                globalThis.__ST_IMAGE_PROXY_UNWRAP_DEBUG__ = info;
+                renderToolCallDebug();
+            },
+        }),
+    );
+
+    const ensureBridgeTop = () => {
+        if (fetchManager?.ensureOnTop?.()) {
             renderToolCallDebug();
-        },
-    });
+        }
+    };
+
+    const ttReady = globalThis.__TAURITAVERN__?.ready || globalThis.__TAURITAVERN_MAIN_READY__;
+    if (ttReady && typeof ttReady.then === 'function') {
+        void ttReady.then(ensureBridgeTop, ensureBridgeTop);
+    }
 
     installXhrBridge({
         XHRClass: globalThis.XMLHttpRequest,
@@ -395,19 +423,35 @@ function initBrowserPlugin() {
     function renderToolCallDebug() {
         const el = document.getElementById('stip_toolcall_debug');
         if (!el) return;
+        const hookStatus = fetchManager?.isOnTop?.() ? '钩子就绪' : '钩子待重挂';
         const d = state.lastToolCallDebug;
         if (!d) {
-            el.textContent = '尚无解包/注入记录（仅在柏宝绘/柏宝书发起对话请求时触发，主聊天 100% 放行）';
+            el.textContent = `状态：${hookStatus} · 尚无解包/注入记录（仅在柏宝绘/柏宝书发起对话请求时触发，主聊天 100% 放行）`;
             return;
         }
         const tools = Array.isArray(d.tools) && d.tools.length ? d.tools.join(', ') : '无工具调用';
+        if (d.pending) {
+            const p = d.injected
+                ? `已注入(${d.toolChoiceMode || 'required'})`
+                : d.skipReason === 'tools-already-present'
+                  ? '跳过注入(已有 tools)'
+                  : '放行中';
+            el.textContent = `请求进行中：${p} · 工具: ${tools} · 等待上游返回…`;
+            return;
+        }
         const outcome = d.unwrapped
             ? '已解包'
-            : d.injected && d.status >= 400
-              ? '请求失败（中转不支持时请改用 auto）'
-              : '直通';
-        const prefix = d.injected ? `已注入(${d.toolChoiceMode || 'required'}) + ${outcome}` : outcome;
-        el.textContent = `最近记录：${prefix} · ${d.protocol} · 工具: ${tools} · HTTP ${d.status}`;
+            : d.upstreamError
+              ? `上游报错(${d.upstreamError})`
+              : d.injected && d.status >= 400
+                ? '请求失败（中转不支持时请改用 auto）'
+                : '直通';
+        const prefix = d.injected
+            ? `已注入(${d.toolChoiceMode || 'required'}) + ${outcome}`
+            : d.skipReason === 'tools-already-present'
+              ? `跳过注入(已有 tools) + ${outcome}`
+              : outcome;
+        el.textContent = `最近记录(${hookStatus})：${prefix} · ${d.protocol} · 工具: ${tools} · HTTP ${d.status}`;
     }
 
     function syncToolCallControlStates() {
@@ -457,6 +501,7 @@ function initBrowserPlugin() {
             () => state.prefs.toolCallUnwrap.baibaiBookInject,
             (v) => {
                 state.prefs.toolCallUnwrap.baibaiBookInject = v;
+                ensureBridgeTop();
                 syncToolCallControlStates();
             },
         );
@@ -757,6 +802,7 @@ function initBrowserPlugin() {
         host.appendChild(root);
 
         document.getElementById('stip_recheck_btn')?.addEventListener('click', () => {
+            ensureBridgeTop();
             void checkServerHealth(true);
         });
 
@@ -817,11 +863,26 @@ function initBrowserPlugin() {
     let attempts = 0;
     let contextSynced = false;
     let uiMounted = false;
+    let eventsHooked = false;
+    const hookStEvents = () => {
+        if (eventsHooked) return true;
+        const ctx = getContext();
+        const es = ctx?.eventSource;
+        const types = ctx?.eventTypes || ctx?.event_types;
+        if (!es || typeof es.on !== 'function') return false;
+        eventsHooked = true;
+        if (types?.APP_READY) es.on(types.APP_READY, ensureBridgeTop);
+        if (types?.EXTENSIONS_FIRST_LOAD) es.on(types.EXTENSIONS_FIRST_LOAD, ensureBridgeTop);
+        return true;
+    };
+
     const timer = setInterval(() => {
         attempts += 1;
+        ensureBridgeTop();
         if (!contextSynced) contextSynced = syncPrefsFromContext();
         if (!uiMounted) uiMounted = mountSettingsPanel();
-        if ((contextSynced && uiMounted) || attempts >= 60) {
+        if (!eventsHooked) hookStEvents();
+        if ((contextSynced && uiMounted && eventsHooked && attempts >= 6) || attempts >= 60) {
             clearInterval(timer);
         }
     }, 500);

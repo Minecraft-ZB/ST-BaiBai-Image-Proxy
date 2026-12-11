@@ -38,7 +38,7 @@ https://github.com/Minecraft-ZB/ST-BaiBai-Image-Proxy.git
 > SillyTavern 出于安全机制，禁止网页端直接安装运行在 Node.js 后端的 `plugins` 插件；因此**前端**在酒馆网页里一键安装，**后端**需要放到酒馆根目录的 **`plugins` 文件夹（注意末尾有复数 `s`！）** 并开启 `enableServerPlugins: true`。
 >
 > ⚠️ **关于 TT 酒馆（TauriTavern）兼容性**：
-> TT 酒馆的后端已从 Node.js 重写为 Rust（Tauri v2），官方不支持 SillyTavern 的 Node.js 服务端插件（`plugins/`），因此**多渠道生图后端转发功能不支持 TT 酒馆**。如果你只需要 **「工具调用类破限预设解包」**（纯前端功能），可直接在 TT 酒馆中仅安装前端扩展尝试使用。
+> TT 酒馆的后端已从 Node.js 重写为 Rust（Tauri v2），官方不支持 SillyTavern 的 Node.js 服务端插件（`plugins/`），因此**多渠道生图后端转发功能不支持 TT 酒馆**。如果你只需要 **「工具调用类破限预设解包」** 与 **「柏宝书主动注入 `reply_output` 工具破限」**（纯前端功能），可直接在 TT 酒馆中仅安装前端扩展使用；本插件已适配 TT 酒馆启动后的 `fetch` 钩子自动重挂。
 
 ---
 
@@ -138,7 +138,7 @@ https://github.com/Minecraft-ZB/ST-BaiBai-Image-Proxy.git
 
 1. 查看酒馆启动日志，出现类似下面这行说明服务端已就绪：
    ```text
-   [st-image-proxy] Ready v2.2.0 at /api/plugins/st-image-proxy (...)
+   [st-image-proxy] Ready v2.2.1 at /api/plugins/st-image-proxy (...)
    ```
 2. 刷新酒馆网页（电脑和手机都刷新一次），打开顶部 **扩展 → ST 通用生图转发代理 (ST-BaiBai-Image-Proxy)**。
 3. 顶部显示绿色 **`后端已连接`** 即安装成功！
@@ -182,8 +182,9 @@ https://github.com/Minecraft-ZB/ST-BaiBai-Image-Proxy.git
   - **兼容柏宝书（响应解包兜底）**：若柏宝书请求返回了工具调用格式，自动解包回纯文本；
   - **柏宝书主动注入 `reply_output` 工具破限（实验性，默认关闭）**：由于柏宝书目前只支持自带提示词走副 API / 主 API（没有柏宝绘那种「预设模式」且副 API 请求体默认带 `tool_choice: 'none'`），勾选本项后，本插件会在柏宝书发起**单楼摘要 / 批量补摘 / 自动或手动总结**时，自动移除 `tool_choice: 'none'`、注入单工具 `reply_output` 并追加简短工具输出要求，再于返回侧自动解包还原为柏宝书所需的 `<thinking> + JSON` 文本。
     - **注入策略（`tool_choice`）**：默认 `required`（破限强制力最强）；若所用模型或中转站不支持 `tool_choice=required` 而报 400 错误，请切换为 **`auto`**（或尝试 `function`）。
-    - **安全隔离**：严格按柏宝书专属核查协议特征匹配，不会误触柏宝绘独立模式、主聊天、柏宝书连通性测试或向量查询重写，也不会覆盖已有非空 `tools`。
-  - 面板下方会实时显示最近一次触发的注入/解包协议、工具名与 HTTP 状态，方便排查（不含聊天敏感正文）。
+    - **安全隔离**：按消息结构精准匹配柏宝书（含旧版 `v1.2.x` 并自动剥离末尾 `<thinking>` 预填充），即使同对话/世界书里同时使用柏宝绘（含 `<bbi_image>` 标签）也不会误排除；同时不会误触柏宝绘任务提示词、主聊天、柏宝书连通性测试或向量查询重写，也不会覆盖已有非空 `tools`。
+    - **与第三方工具破限反代（如双马尾等）同用说明**：若你连接的上游反代本身也会强制改写/替换 `tools`（例如替换为 `submit_story_output`），最终模型看到的工具定义以上游反代覆盖结果为准；本插件返回侧仍会自动解包这些非 `context` 单输出工具名。
+  - 面板下方会实时显示 `钩子就绪` 状态及最近一次触发的注入/解包协议、工具名与 HTTP / 上游报错状态，方便排查（不含聊天敏感正文）。
 
 ### 5. 生图扩展转发与底层开关说明
 

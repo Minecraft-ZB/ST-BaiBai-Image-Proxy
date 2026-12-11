@@ -50,26 +50,46 @@ export const BAIBAI_IMAGE_SIGNATURES = [
     '[BBI_WI:',
 ];
 
-const BAIBAI_IMAGE_EXCLUDE_MARKERS = [
+/**
+ * 仅包含柏宝绘任务提示词本身的标题/协议特征，绝不包含聊天正文/世界书里可能出现的 <bbi_image> 标签。
+ */
+const BAIBAI_IMAGE_TASK_HEADERS = [
     ...BAIBAI_IMAGE_SIGNATURES,
     '剧情画面规划与生图提示词编写员',
     '[NovelAI 4.5/V5 Prompt Specification]',
-    '<bbi_image>',
 ];
 
 /**
- * 柏宝书（ST-BaiBai-Book）摘要/批量补摘/总结/二次总结专属特征：
- * 即使自定义了破限词或摘要模板，engine.ts 仍会附加含【检查记录与最终结果输出协议】的核查清单，
- * 且绝不会出现在柏宝绘独立模式、主聊天或连通性测试中。
+ * 柏宝书（ST-BaiBai-Book）包装用户世界书/角色卡/人设/聊天正文的资料块前缀：
+ * 这些块里可能夹带任意聊天内容或世界书文本，检查柏宝绘排除特征时跳过它们，避免误排除。
+ */
+const BAIBAI_BOOK_DATA_WRAPPER_PREFIXES = [
+    '【世界设定',
+    '【角色设定',
+    '【主角设定',
+    '【主角】',
+    '【待摘要',
+    '【待融合的摘要',
+];
+
+/**
+ * 柏宝书（ST-BaiBai-Book）摘要/批量补摘/总结/二次总结专属特征（覆盖 v1.0 ~ v1.3.5+）：
+ * 即使自定义了破限词或摘要模板，engine.ts 仍会附加核查清单，
+ * 且绝不会出现在柏宝绘独立模式、主聊天（含私密简报与旁注协议）、查询重写或连通性测试中。
  */
 export const BAIBAI_BOOK_EXCLUSIVE_SIGNATURES = [
     '【检查记录与最终结果输出协议】',
     '【输出前核查】',
+    '【输出前思考】',
+    '【输出前思考(简要)】',
     '【输出前思考(逐楼核查)】',
     '【压缩任务的事实整理与核查】',
     '你是严谨的剧情记忆整理员',
     '你是剧情压缩助手',
     '你是长期剧情数据库的事实压缩器',
+    '【主角当前档案(本轮之前,只读参考)】',
+    '【待融合的摘要(',
+    '【待摘要的多个楼层(',
 ];
 
 export const BAIBAI_BOOK_SIGNATURES = [
@@ -77,6 +97,7 @@ export const BAIBAI_BOOK_SIGNATURES = [
     '<nvwa_standalone_core>',
     '<nvwa_model_identity>',
     'NVWA 是源氏集团创建的人工智能模型',
+    '<sanctuary_override_directive>',
 ];
 
 function extractUrl(input) {
@@ -88,10 +109,29 @@ function extractUrl(input) {
     return '';
 }
 
+export function isChatGenerateRequest(input) {
+    return extractUrl(input).includes(GENERATE_PATH);
+}
+
+function resolveBodyText(init, bodyOverride) {
+    if (typeof bodyOverride === 'string') return bodyOverride;
+    return typeof init?.body === 'string' ? init.body : '';
+}
+
+function messageText(msg) {
+    if (!msg || typeof msg !== 'object') return '';
+    return contentToPlainString(msg.content);
+}
+
+function isBaiBaiBookDataWrapperMessage(text) {
+    const trimmed = text.trimStart();
+    return BAIBAI_BOOK_DATA_WRAPPER_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+
 export function matchToolCallPluginSignature(input, init, options = {}) {
-    if (!extractUrl(input).includes(GENERATE_PATH)) return null;
-    const body = init?.body;
-    if (typeof body !== 'string' || !body) return null;
+    if (!isChatGenerateRequest(input)) return null;
+    const body = resolveBodyText(init, options.rawBody);
+    if (!body) return null;
 
     const includeImage = options.includeBaiBaiImage !== false;
     const includeBook = options.includeBaiBaiBook !== false;
@@ -111,14 +151,44 @@ export function matchToolCallPluginSignature(input, init, options = {}) {
 
 /**
  * 严格匹配适合主动注入 reply_output 工具破限的柏宝书请求（摘要/批量补摘/总结/二次总结）。
- * 显式排除柏宝绘（含独立模式共享 <nvwa_standalone_core> 的情况）、连通性测试、查询重写及主聊天。
+ * 按消息结构检查，避免世界书/角色卡/聊天正文里的 <bbi_image> 等词误排除柏宝书；
+ * 同时排除柏宝绘任务提示词（含共享 <nvwa_standalone_core> 的独立模式）、连通性测试、查询重写及主聊天。
  */
-export function matchBaiBaiBookInjectTarget(input, init) {
-    if (!extractUrl(input).includes(GENERATE_PATH)) return null;
-    const body = init?.body;
-    if (typeof body !== 'string' || !body) return null;
+export function matchBaiBaiBookInjectTarget(input, init, bodyOverride) {
+    if (!isChatGenerateRequest(input)) return null;
+    const body = resolveBodyText(init, bodyOverride);
+    if (!body) return null;
 
-    for (const excl of BAIBAI_IMAGE_EXCLUDE_MARKERS) {
+    let parsed = null;
+    try {
+        parsed = JSON.parse(body);
+    } catch {
+        parsed = null;
+    }
+
+    if (parsed && typeof parsed === 'object' && Array.isArray(parsed.messages)) {
+        let matchedSig = null;
+        for (const msg of parsed.messages) {
+            const text = messageText(msg);
+            if (!text) continue;
+            if (!matchedSig) {
+                for (const sig of BAIBAI_BOOK_EXCLUSIVE_SIGNATURES) {
+                    if (text.includes(sig)) {
+                        matchedSig = sig;
+                        break;
+                    }
+                }
+            }
+            if (!isBaiBaiBookDataWrapperMessage(text)) {
+                for (const excl of BAIBAI_IMAGE_TASK_HEADERS) {
+                    if (text.includes(excl)) return null;
+                }
+            }
+        }
+        return matchedSig;
+    }
+
+    for (const excl of BAIBAI_IMAGE_TASK_HEADERS) {
         if (body.includes(excl)) return null;
     }
     for (const sig of BAIBAI_BOOK_EXCLUSIVE_SIGNATURES) {
@@ -140,8 +210,22 @@ export function resolveInjectedToolChoice(mode) {
     return 'required';
 }
 
+function isThinkingPrefillMessage(msg) {
+    if (!msg || typeof msg !== 'object' || msg.role !== 'assistant') return false;
+    const text = contentToPlainString(msg.content).trim();
+    if (!text || text.length > 200) return false;
+    return /^<think(?:ing)?\b[^>]*>/i.test(text) && !/<\/think(?:ing)?>/i.test(text);
+}
+
 function appendDirectiveToMessages(messages) {
     const cloned = messages.map((m) => (m && typeof m === 'object' ? { ...m } : m));
+    // 兼容旧版柏宝书（v1.2.x）：剥离末尾未闭合的 assistant <thinking> 预填充，避免上游拒绝或忽略 tool_choice。
+    let strippedPrefill = false;
+    while (cloned.length > 1 && isThinkingPrefillMessage(cloned[cloned.length - 1])) {
+        cloned.pop();
+        strippedPrefill = true;
+    }
+
     // 优先附在末尾的非 assistant 消息上，避免破坏消息角色交替结构（柏宝书末尾通常为 system 核查清单或 user）。
     for (let i = cloned.length - 1; i >= 0; i -= 1) {
         const msg = cloned[i];
@@ -150,7 +234,7 @@ function appendDirectiveToMessages(messages) {
             if (!msg.content.includes('【工具输出要求】')) {
                 msg.content = `${msg.content}\n\n${REPLY_OUTPUT_DIRECTIVE}`;
             }
-            return cloned;
+            return { messages: cloned, strippedPrefill };
         }
         if (Array.isArray(msg.content)) {
             const already = msg.content.some(
@@ -159,11 +243,11 @@ function appendDirectiveToMessages(messages) {
             if (!already) {
                 msg.content = [...msg.content, { type: 'text', text: `\n\n${REPLY_OUTPUT_DIRECTIVE}` }];
             }
-            return cloned;
+            return { messages: cloned, strippedPrefill };
         }
     }
     cloned.push({ role: 'user', content: REPLY_OUTPUT_DIRECTIVE });
-    return cloned;
+    return { messages: cloned, strippedPrefill };
 }
 
 /**
@@ -171,8 +255,8 @@ function appendDirectiveToMessages(messages) {
  * 若请求体已有非空 tools（例如其他脚本或预设已接管），则原样放行避免冲突。
  */
 export function injectBaiBaiBookToolCall(init, options = {}) {
-    const rawBody = init?.body;
-    if (typeof rawBody !== 'string' || !rawBody) {
+    const rawBody = resolveBodyText(init, options.rawBody);
+    if (!rawBody) {
         return { init, injected: false, reason: 'no-body' };
     }
 
@@ -192,9 +276,10 @@ export function injectBaiBaiBookToolCall(init, options = {}) {
     }
 
     const toolChoiceMode = normalizeToolChoiceMode(options.toolChoiceMode);
+    const { messages, strippedPrefill } = appendDirectiveToMessages(parsed.messages);
     const nextPayload = {
         ...parsed,
-        messages: appendDirectiveToMessages(parsed.messages),
+        messages,
         tools: [JSON.parse(JSON.stringify(REPLY_OUTPUT_TOOL))],
         tool_choice: resolveInjectedToolChoice(toolChoiceMode),
     };
@@ -208,6 +293,7 @@ export function injectBaiBaiBookToolCall(init, options = {}) {
         init: nextInit,
         injected: true,
         toolChoiceMode,
+        strippedPrefill,
     };
 }
 
@@ -762,6 +848,8 @@ export async function unwrapToolCallResponse(resp, matchedSig, onDebug, extraDeb
         contentType: resp.headers?.get?.('content-type') || '',
         injected: Boolean(extraDebug?.injected),
         toolChoiceMode: extraDebug?.toolChoiceMode || '',
+        skipReason: extraDebug?.skipReason || '',
+        upstreamError: '',
         unwrapped: false,
         protocol: 'passthrough',
         tools: [],
@@ -793,6 +881,17 @@ export async function unwrapToolCallResponse(resp, matchedSig, onDebug, extraDeb
 
     try {
         const parsed = JSON.parse(rawText);
+        if (parsed?.error) {
+            const rawErr =
+                typeof parsed.error === 'string'
+                    ? parsed.error
+                    : typeof parsed.error?.message === 'string'
+                      ? parsed.error.message
+                      : JSON.stringify(parsed.error);
+            debugInfo.upstreamError = String(rawErr).slice(0, 160);
+            onDebug?.(debugInfo);
+            return resp;
+        }
         const rewritten = rewriteToolCallJson(parsed, debugInfo);
         if (!rewritten) return resp;
         onDebug?.(debugInfo);

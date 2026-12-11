@@ -1,5 +1,6 @@
 import {
     injectBaiBaiBookToolCall,
+    isChatGenerateRequest,
     matchBaiBaiBookInjectTarget,
     matchToolCallPluginSignature,
     normalizeToolChoiceMode,
@@ -231,6 +232,61 @@ function readCsrfFromHeaders(rawHeaders) {
     }
 }
 
+async function readGenerateBodyText(input, init) {
+    if (typeof init?.body === 'string') return init.body;
+    if (typeof Request !== 'undefined' && input instanceof Request && init?.body === undefined) {
+        try {
+            return await input.clone().text();
+        } catch {
+            return '';
+        }
+    }
+    return '';
+}
+
+/**
+ * Generation-guarded top-layer fetch manager.
+ * Survives late host re-patching (e.g., TauriTavern's `initializeTauriIntegration` re-calling `interceptors.patchFetch()`
+ * or third-party extensions wrapping `window.fetch` after startup) without ever double-executing or creating recursion:
+ * superseded generations automatically become transparent passthroughs.
+ */
+export function installManagedFetchBridge(targetWindow, createBridgeForDownstream) {
+    let activeGen = 0;
+    let currentDownstream =
+        typeof targetWindow?.fetch === 'function' ? targetWindow.fetch.bind(targetWindow) : null;
+
+    function ensureOnTop() {
+        const current = targetWindow?.fetch;
+        if (typeof current !== 'function') return false;
+        if (current.__stipBridgeGen === activeGen && activeGen > 0) {
+            return false;
+        }
+        const myGen = ++activeGen;
+        const downstream = current.bind(targetWindow);
+        currentDownstream = downstream;
+        const coreBridge = createBridgeForDownstream(downstream);
+
+        const wrapper = function stipManagedFetch(input, init) {
+            if (myGen !== activeGen) {
+                return downstream(input, init);
+            }
+            return coreBridge(input, init);
+        };
+        wrapper.__stipBridgeGen = myGen;
+        targetWindow.fetch = wrapper;
+        return true;
+    }
+
+    ensureOnTop();
+
+    return {
+        ensureOnTop,
+        isOnTop: () => Boolean(activeGen > 0 && targetWindow?.fetch?.__stipBridgeGen === activeGen),
+        getGeneration: () => activeGen,
+        getDownstream: () => currentDownstream,
+    };
+}
+
 /**
  * Create a wrapped fetch() that routes enabled channels through the SillyTavern backend plugin
  * while applying tool and compatibility switches cleanly.
@@ -270,28 +326,59 @@ export function createFetchBridge({
         // 1. Independent frontend compatibility:
         //    - Optional active `reply_output` tool injection for BaiBai-Book (experimental, default OFF);
         //    - Passive tool-call response unwrapping for BaiBai-Image / BaiBai-Book.
-        if (prefs?.toolCallUnwrap?.enabled) {
-            if (prefs.toolCallUnwrap.baibaiBookInject) {
-                const injectSig = matchBaiBaiBookInjectTarget(input, init);
-                if (injectSig) {
-                    const result = injectBaiBaiBookToolCall(init, {
-                        toolChoiceMode: prefs.toolCallUnwrap.baibaiBookToolChoice,
-                    });
-                    const resp = await origFetch(input, result.init);
-                    return unwrapToolCallResponse(resp, injectSig, onToolCallDebug, {
-                        injected: result.injected,
-                        toolChoiceMode: result.injected ? result.toolChoiceMode : '',
-                    });
+        if (prefs?.toolCallUnwrap?.enabled && isChatGenerateRequest(input)) {
+            const rawBody = await readGenerateBodyText(input, init);
+            if (rawBody) {
+                if (prefs.toolCallUnwrap.baibaiBookInject) {
+                    const injectSig = matchBaiBaiBookInjectTarget(input, init, rawBody);
+                    if (injectSig) {
+                        const result = injectBaiBaiBookToolCall(init, {
+                            rawBody,
+                            toolChoiceMode: prefs.toolCallUnwrap.baibaiBookToolChoice,
+                        });
+                        onToolCallDebug?.({
+                            time: new Date().toISOString(),
+                            signature: injectSig,
+                            status: 0,
+                            pending: true,
+                            injected: result.injected,
+                            toolChoiceMode: result.injected ? result.toolChoiceMode : '',
+                            skipReason: result.injected ? '' : result.reason || '',
+                            upstreamError: '',
+                            unwrapped: false,
+                            protocol: 'pending',
+                            tools: result.injected ? ['reply_output'] : [],
+                        });
+                        const isReq = typeof Request !== 'undefined' && input instanceof Request;
+                        const forwardInput = result.injected && isReq ? extractUrl(input) : input;
+                        const forwardInit =
+                            result.injected && isReq
+                                ? {
+                                      method: input.method,
+                                      headers: input.headers,
+                                      signal: input.signal,
+                                      ...(init || {}),
+                                      body: result.init.body,
+                                  }
+                                : result.init;
+                        const resp = await origFetch(forwardInput, forwardInit);
+                        return unwrapToolCallResponse(resp, injectSig, onToolCallDebug, {
+                            injected: result.injected,
+                            toolChoiceMode: result.injected ? result.toolChoiceMode : '',
+                            skipReason: result.injected ? '' : result.reason || '',
+                        });
+                    }
                 }
-            }
 
-            const matchedSig = matchToolCallPluginSignature(input, init, {
-                includeBaiBaiImage: prefs.toolCallUnwrap.baibaiImage,
-                includeBaiBaiBook: prefs.toolCallUnwrap.baibaiBook,
-            });
-            if (matchedSig) {
-                const resp = await origFetch(input, init);
-                return unwrapToolCallResponse(resp, matchedSig, onToolCallDebug);
+                const matchedSig = matchToolCallPluginSignature(input, init, {
+                    rawBody,
+                    includeBaiBaiImage: prefs.toolCallUnwrap.baibaiImage,
+                    includeBaiBaiBook: prefs.toolCallUnwrap.baibaiBook,
+                });
+                if (matchedSig) {
+                    const resp = await origFetch(input, init);
+                    return unwrapToolCallResponse(resp, matchedSig, onToolCallDebug);
+                }
             }
         }
 
