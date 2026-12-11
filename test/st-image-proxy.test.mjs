@@ -14,6 +14,7 @@ import {
     mergeClientPrefs,
     resolveBridgeTarget,
 } from '../client/bridge.js';
+import { formatToolCallDiagnosis } from '../client/toolcallUnwrap.js';
 import { createDefaultConfig, PLUGIN_ID } from '../server/config.mjs';
 import {
     extractUpstreamAuth,
@@ -1225,4 +1226,147 @@ test('regressions: <bbi_image> coexistence, legacy BaiBai-Book v1.2 prefill stri
     assert.equal(await extResp.text(), 'native:https://example.com/ping');
     assert.equal(externalNativeHits, 1);
     assert.equal(bridgeRunCount, 2);
+});
+
+test('diagnostics: clearly reports content_filter, length, plain-text stop, external tool conflict, HTTP 400, and streaming progress', async () => {
+    const makeBookReq = (extra = {}) =>
+        JSON.stringify({
+            model: 'global:deepseek-v4.1-flash',
+            messages: [
+                { role: 'system', content: '你是严谨的剧情记忆整理员。' },
+                { role: 'user', content: '【主角】A' },
+                { role: 'system', content: '【输出前核查】\n【检查记录与最终结果输出协议】' },
+            ],
+            tool_choice: 'none',
+            ...extra,
+        });
+
+    // 1. SSE stream cut off by content_filter after reasoning_content (zero tool_calls)
+    const events1 = [];
+    const sseFilterBridge = createFetchBridge({
+        origFetch: async () => {
+            const sse = [
+                `data: ${JSON.stringify({ model: 'deepseek-v4.1-flash', choices: [{ index: 0, delta: { reasoning_content: 'thinking...' }, finish_reason: null }] })}`,
+                `data: ${JSON.stringify({ model: 'deepseek-v4.1-flash', choices: [{ index: 0, delta: {}, finish_reason: 'content_filter' }] })}`,
+                'data: [DONE]',
+            ].join('\n');
+            return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+        },
+        getOrigin: () => 'https://st.example.com',
+        getPrefs: () =>
+            mergeClientPrefs({
+                masterEnabled: false,
+                toolCallUnwrap: { enabled: true, baibaiBookInject: true, baibaiBookToolChoice: 'required' },
+            }),
+        getChannels: () => [],
+        ensureServerHealthy: async () => false,
+        getContextHeaders: () => ({}),
+        onToolCallDebug: (d) => events1.push({ ...d }),
+    });
+
+    const rFilter = await sseFilterBridge('/api/backends/chat-completions/generate', {
+        method: 'POST',
+        body: makeBookReq({ stream: true }),
+    });
+    // Must have emitted an active streaming=true state before completion
+    const midStreamEvt = events1.find((e) => e.streaming === true);
+    assert.ok(midStreamEvt);
+    assert.equal(formatToolCallDiagnosis(midStreamEvt).level, 'pending');
+
+    await rFilter.text();
+    const finalFilter = events1.at(-1);
+    assert.equal(finalFilter.streaming, false);
+    assert.equal(finalFilter.finishReason, 'content_filter');
+    assert.equal(finalFilter.hasReasoning, true);
+    const diagFilter = formatToolCallDiagnosis(finalFilter, { hookOnTop: true });
+    assert.equal(diagFilter.level, 'warn');
+    assert.ok(diagFilter.summary.includes('上游内容审核拦截'));
+    assert.ok(diagFilter.summary.includes('content_filter'));
+    assert.ok(diagFilter.copyText.includes('finish=content_filter'));
+    assert.ok(diagFilter.copyText.includes('model=global:deepseek-v4.1-flash'));
+
+    // 2. External tool conflict (e.g. 双马尾 already attached submit_story_output) with plain-text response
+    const events2 = [];
+    const conflictBridge = createFetchBridge({
+        origFetch: async () =>
+            new Response(
+                JSON.stringify({
+                    choices: [{ index: 0, message: { role: 'assistant', content: '纯文本回复' }, finish_reason: 'stop' }],
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+            ),
+        getOrigin: () => 'https://st.example.com',
+        getPrefs: () =>
+            mergeClientPrefs({
+                masterEnabled: false,
+                toolCallUnwrap: { enabled: true, baibaiBookInject: true },
+            }),
+        getChannels: () => [],
+        ensureServerHealthy: async () => false,
+        getContextHeaders: () => ({}),
+        onToolCallDebug: (d) => events2.push({ ...d }),
+    });
+    await conflictBridge('/api/backends/chat-completions/generate', {
+        method: 'POST',
+        body: makeBookReq({
+            tools: [{ type: 'function', function: { name: 'submit_story_output', parameters: { type: 'object', properties: {} } } }],
+        }),
+    });
+    const diagConflict = formatToolCallDiagnosis(events2.at(-1));
+    assert.equal(diagConflict.level, 'warn');
+    assert.ok(diagConflict.summary.includes('submit_story_output'));
+    assert.ok(diagConflict.copyText.includes('existingTools=submit_story_output'));
+
+    // 3. Plain-text stop, length truncation, HTTP 400 error, and success formatting
+    const diagLength = formatToolCallDiagnosis({
+        target: '柏宝书',
+        injected: true,
+        toolChoiceMode: 'required',
+        status: 200,
+        finishReason: 'length',
+        hasReasoning: true,
+        textLen: 0,
+        unwrapped: false,
+    });
+    assert.equal(diagLength.level, 'warn');
+    assert.ok(diagLength.summary.includes('输出超长被截断'));
+
+    const diagPlain = formatToolCallDiagnosis({
+        target: '柏宝书',
+        injected: true,
+        toolChoiceMode: 'required',
+        status: 200,
+        finishReason: 'stop',
+        textLen: 120,
+        unwrapped: false,
+    });
+    assert.equal(diagPlain.level, 'warn');
+    assert.ok(diagPlain.summary.includes('直接输出了纯文本 120 字'));
+
+    const diagErr = formatToolCallDiagnosis({
+        target: '柏宝书',
+        injected: true,
+        toolChoiceMode: 'required',
+        status: 400,
+        upstreamError: 'tool_choice required is not supported',
+        unwrapped: false,
+    });
+    assert.equal(diagErr.level, 'error');
+    assert.ok(diagErr.summary.includes('自动模式 auto'));
+    assert.ok(diagErr.detail.includes('tool_choice required is not supported'));
+
+    const diagOk = formatToolCallDiagnosis({
+        target: '柏宝书',
+        injected: true,
+        toolChoiceMode: 'required',
+        status: 200,
+        protocol: 'openai-sse',
+        finishReason: 'tool_calls',
+        tools: ['reply_output'],
+        unwrapped: true,
+        elapsedMs: 4200,
+    });
+    assert.equal(diagOk.level, 'ok');
+    assert.ok(diagOk.summary.includes('正常生效'));
+    assert.ok(diagOk.detail.includes('4.2s'));
 });

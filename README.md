@@ -138,7 +138,7 @@ https://github.com/Minecraft-ZB/ST-BaiBai-Image-Proxy.git
 
 1. 查看酒馆启动日志，出现类似下面这行说明服务端已就绪：
    ```text
-   [st-image-proxy] Ready v2.2.1 at /api/plugins/st-image-proxy (...)
+   [st-image-proxy] Ready v2.2.2 at /api/plugins/st-image-proxy (...)
    ```
 2. 刷新酒馆网页（电脑和手机都刷新一次），打开顶部 **扩展 → ST 通用生图转发代理 (ST-BaiBai-Image-Proxy)**。
 3. 顶部显示绿色 **`后端已连接`** 即安装成功！
@@ -184,7 +184,7 @@ https://github.com/Minecraft-ZB/ST-BaiBai-Image-Proxy.git
     - **注入策略（`tool_choice`）**：默认 `required`（破限强制力最强）；若所用模型或中转站不支持 `tool_choice=required` 而报 400 错误，请切换为 **`auto`**（或尝试 `function`）。
     - **安全隔离**：按消息结构精准匹配柏宝书（含旧版 `v1.2.x` 并自动剥离末尾 `<thinking>` 预填充），即使同对话/世界书里同时使用柏宝绘（含 `<bbi_image>` 标签）也不会误排除；同时不会误触柏宝绘任务提示词、主聊天、柏宝书连通性测试或向量查询重写，也不会覆盖已有非空 `tools`。
     - **与第三方工具破限反代（如双马尾等）同用说明**：若你连接的上游反代本身也会强制改写/替换 `tools`（例如替换为 `submit_story_output`），最终模型看到的工具定义以上游反代覆盖结果为准；本插件返回侧仍会自动解包这些非 `context` 单输出工具名。
-  - 面板下方会实时显示 `钩子就绪` 状态及最近一次触发的注入/解包协议、工具名与 HTTP / 上游报错状态，方便排查（不含聊天敏感正文）。
+  - 面板下方配有彩色状态诊断卡片和 **「复制诊断」** 按钮：实时区分 `⏳ 流式接收中`、`✅ 正常生效`、`⚠️ 上游内容审核拦截 (content_filter)`、`⚠️ 输出超长截断 (length)`、`⚠️ 模型未走工具直接输出纯文本`、`⚠️ 已有外部工具冲突（如 submit_story_output）` 以及 `❌ HTTP / 上游报错`，且复制内容绝不含聊天正文或密钥，方便一眼自查或发给作者排查。
 
 ### 5. 生图扩展转发与底层开关说明
 

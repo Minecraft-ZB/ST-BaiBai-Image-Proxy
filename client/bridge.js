@@ -1,4 +1,6 @@
 import {
+    extractRequestMeta,
+    inferTargetLabel,
     injectBaiBaiBookToolCall,
     isChatGenerateRequest,
     matchBaiBaiBookInjectTarget,
@@ -329,22 +331,36 @@ export function createFetchBridge({
         if (prefs?.toolCallUnwrap?.enabled && isChatGenerateRequest(input)) {
             const rawBody = await readGenerateBodyText(input, init);
             if (rawBody) {
+                const reqMeta = extractRequestMeta(rawBody);
                 if (prefs.toolCallUnwrap.baibaiBookInject) {
                     const injectSig = matchBaiBaiBookInjectTarget(input, init, rawBody);
                     if (injectSig) {
+                        const startedAt = Date.now();
                         const result = injectBaiBaiBookToolCall(init, {
                             rawBody,
                             toolChoiceMode: prefs.toolCallUnwrap.baibaiBookToolChoice,
                         });
-                        onToolCallDebug?.({
-                            time: new Date().toISOString(),
-                            signature: injectSig,
-                            status: 0,
-                            pending: true,
+                        const extra = {
+                            target: '柏宝书',
+                            model: result.model || reqMeta.model,
+                            startedAt,
                             injected: result.injected,
                             toolChoiceMode: result.injected ? result.toolChoiceMode : '',
                             skipReason: result.injected ? '' : result.reason || '',
+                            existingTools: result.existingTools || reqMeta.existingTools,
+                        };
+                        onToolCallDebug?.({
+                            time: new Date().toISOString(),
+                            signature: injectSig,
+                            ...extra,
+                            status: 0,
+                            pending: true,
+                            streaming: false,
                             upstreamError: '',
+                            streamError: '',
+                            finishReason: '',
+                            hasReasoning: false,
+                            textLen: 0,
                             unwrapped: false,
                             protocol: 'pending',
                             tools: result.injected ? ['reply_output'] : [],
@@ -361,12 +377,29 @@ export function createFetchBridge({
                                       body: result.init.body,
                                   }
                                 : result.init;
-                        const resp = await origFetch(forwardInput, forwardInit);
-                        return unwrapToolCallResponse(resp, injectSig, onToolCallDebug, {
-                            injected: result.injected,
-                            toolChoiceMode: result.injected ? result.toolChoiceMode : '',
-                            skipReason: result.injected ? '' : result.reason || '',
-                        });
+                        try {
+                            const resp = await origFetch(forwardInput, forwardInit);
+                            return unwrapToolCallResponse(resp, injectSig, onToolCallDebug, extra);
+                        } catch (err) {
+                            onToolCallDebug?.({
+                                time: new Date().toISOString(),
+                                signature: injectSig,
+                                ...extra,
+                                status: 0,
+                                pending: false,
+                                streaming: false,
+                                upstreamError: '',
+                                streamError: err instanceof Error ? err.message : String(err || '网络请求异常'),
+                                finishReason: '',
+                                hasReasoning: false,
+                                textLen: 0,
+                                elapsedMs: Math.max(0, Date.now() - startedAt),
+                                unwrapped: false,
+                                protocol: 'error',
+                                tools: [],
+                            });
+                            throw err;
+                        }
                     }
                 }
 
@@ -376,8 +409,56 @@ export function createFetchBridge({
                     includeBaiBaiBook: prefs.toolCallUnwrap.baibaiBook,
                 });
                 if (matchedSig) {
-                    const resp = await origFetch(input, init);
-                    return unwrapToolCallResponse(resp, matchedSig, onToolCallDebug);
+                    const startedAt = Date.now();
+                    const target = inferTargetLabel(matchedSig);
+                    const extra = {
+                        target,
+                        model: reqMeta.model,
+                        startedAt,
+                        injected: false,
+                        toolChoiceMode: '',
+                        skipReason: '',
+                        existingTools: reqMeta.existingTools,
+                    };
+                    onToolCallDebug?.({
+                        time: new Date().toISOString(),
+                        signature: matchedSig,
+                        ...extra,
+                        status: 0,
+                        pending: true,
+                        streaming: false,
+                        upstreamError: '',
+                        streamError: '',
+                        finishReason: '',
+                        hasReasoning: false,
+                        textLen: 0,
+                        unwrapped: false,
+                        protocol: 'pending',
+                        tools: [],
+                    });
+                    try {
+                        const resp = await origFetch(input, init);
+                        return unwrapToolCallResponse(resp, matchedSig, onToolCallDebug, extra);
+                    } catch (err) {
+                        onToolCallDebug?.({
+                            time: new Date().toISOString(),
+                            signature: matchedSig,
+                            ...extra,
+                            status: 0,
+                            pending: false,
+                            streaming: false,
+                            upstreamError: '',
+                            streamError: err instanceof Error ? err.message : String(err || '网络请求异常'),
+                            finishReason: '',
+                            hasReasoning: false,
+                            textLen: 0,
+                            elapsedMs: Math.max(0, Date.now() - startedAt),
+                            unwrapped: false,
+                            protocol: 'error',
+                            tools: [],
+                        });
+                        throw err;
+                    }
                 }
             }
         }

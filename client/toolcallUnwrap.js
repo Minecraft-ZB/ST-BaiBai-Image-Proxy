@@ -254,6 +254,29 @@ function appendDirectiveToMessages(messages) {
  * 针对已确认的柏宝书请求体注入单工具 reply_output 与 tool_choice，不原地修改入参 init。
  * 若请求体已有非空 tools（例如其他脚本或预设已接管），则原样放行避免冲突。
  */
+export function extractRequestMeta(rawBody) {
+    if (typeof rawBody !== 'string' || !rawBody) return { model: '', stream: false, existingTools: [] };
+    try {
+        const parsed = JSON.parse(rawBody);
+        const model = typeof parsed?.model === 'string' ? parsed.model.trim() : '';
+        const stream = Boolean(parsed?.stream);
+        const existingTools = Array.isArray(parsed?.tools)
+            ? parsed.tools
+                  .map((t) => t?.function?.name || t?.name || '')
+                  .filter((n) => typeof n === 'string' && n.trim())
+            : [];
+        return { model, stream, existingTools };
+    } catch {
+        return { model: '', stream: false, existingTools: [] };
+    }
+}
+
+export function inferTargetLabel(sig) {
+    if (!sig) return '';
+    if (BAIBAI_IMAGE_SIGNATURES.includes(sig)) return '柏宝绘';
+    return '柏宝书';
+}
+
 export function injectBaiBaiBookToolCall(init, options = {}) {
     const rawBody = resolveBodyText(init, options.rawBody);
     if (!rawBody) {
@@ -271,8 +294,12 @@ export function injectBaiBaiBookToolCall(init, options = {}) {
         return { init, injected: false, reason: 'no-messages' };
     }
 
+    const model = typeof parsed.model === 'string' ? parsed.model.trim() : '';
     if (Array.isArray(parsed.tools) && parsed.tools.length > 0) {
-        return { init, injected: false, reason: 'tools-already-present' };
+        const existingTools = parsed.tools
+            .map((t) => t?.function?.name || t?.name || '')
+            .filter((n) => typeof n === 'string' && n.trim());
+        return { init, injected: false, reason: 'tools-already-present', existingTools, model };
     }
 
     const toolChoiceMode = normalizeToolChoiceMode(options.toolChoiceMode);
@@ -294,6 +321,7 @@ export function injectBaiBaiBookToolCall(init, options = {}) {
         injected: true,
         toolChoiceMode,
         strippedPrefill,
+        model,
     };
 }
 
@@ -437,9 +465,30 @@ function buildCleanHeaders(origHeaders, contentType) {
 export function rewriteToolCallJson(data, debugInfo = {}) {
     if (!data || typeof data !== 'object') return null;
 
+    if (typeof data.model === 'string' && data.model.trim() && !debugInfo.model) {
+        debugInfo.model = data.model.trim();
+    }
+
     // 1. OpenAI compatible: choices[0].message.tool_calls
     const choice = Array.isArray(data.choices) ? data.choices[0] : null;
     const msg = choice?.message;
+    if (choice) {
+        if (typeof choice.finish_reason === 'string' && choice.finish_reason) {
+            debugInfo.finishReason = choice.finish_reason;
+        }
+        if (msg) {
+            if (typeof msg.reasoning_content === 'string' && msg.reasoning_content.trim()) {
+                debugInfo.hasReasoning = true;
+            } else if (typeof msg.reasoning === 'string' && msg.reasoning.trim()) {
+                debugInfo.hasReasoning = true;
+            }
+            const plain = contentToPlainString(msg.content).trim();
+            if (plain) debugInfo.textLen = plain.length;
+        }
+        if (!debugInfo.protocol || debugInfo.protocol === 'passthrough') {
+            debugInfo.protocol = 'openai-json';
+        }
+    }
     if (msg && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
         const candidates = pickTargetTools(
             msg.tool_calls.map((tc) => ({ name: tc?.function?.name, rawArgs: tc?.function?.arguments })),
@@ -464,8 +513,23 @@ export function rewriteToolCallJson(data, debugInfo = {}) {
 
     // 2. Google Gemini native: candidates[0].content.parts[].functionCall
     const cand = Array.isArray(data.candidates) ? data.candidates[0] : null;
+    if (cand) {
+        if (typeof cand.finishReason === 'string' && cand.finishReason) {
+            debugInfo.finishReason = cand.finishReason;
+        }
+        if (!debugInfo.protocol || debugInfo.protocol === 'passthrough') {
+            debugInfo.protocol = 'gemini-json';
+        }
+    }
     const parts = cand?.content?.parts;
     if (Array.isArray(parts)) {
+        let plainLen = 0;
+        for (const p of parts) {
+            if (p?.thought) debugInfo.hasReasoning = true;
+            else if (typeof p?.text === 'string') plainLen += p.text.trim().length;
+        }
+        if (plainLen > 0) debugInfo.textLen = plainLen;
+
         const candidates = pickTargetTools(
             parts
                 .filter((p) => p?.functionCall)
@@ -491,6 +555,19 @@ export function rewriteToolCallJson(data, debugInfo = {}) {
 
     // 3. Anthropic Claude native: content[].type === 'tool_use'
     if (Array.isArray(data.content)) {
+        if (typeof data.stop_reason === 'string' && data.stop_reason) {
+            debugInfo.finishReason = data.stop_reason;
+        }
+        if (!debugInfo.protocol || debugInfo.protocol === 'passthrough') {
+            debugInfo.protocol = 'claude-json';
+        }
+        let plainLen = 0;
+        for (const b of data.content) {
+            if (b?.type === 'thinking') debugInfo.hasReasoning = true;
+            else if (b?.type === 'text' && typeof b.text === 'string') plainLen += b.text.trim().length;
+        }
+        if (plainLen > 0) debugInfo.textLen = plainLen;
+
         const candidates = pickTargetTools(
             data.content
                 .filter((b) => b?.type === 'tool_use')
@@ -666,10 +743,23 @@ export function rewriteToolCallSse(resp, debugInfo = {}, onDebug) {
                     }
                     if (
                         evType === 'content_block_delta' &&
+                        parsed?.delta?.type === 'thinking_delta' &&
+                        typeof parsed.delta.thinking === 'string' &&
+                        parsed.delta.thinking
+                    ) {
+                        debugInfo.hasReasoning = true;
+                    }
+                    if (
+                        evType === 'content_block_delta' &&
                         parsed?.delta?.type === 'text_delta' &&
                         typeof parsed.delta.text === 'string'
                     ) {
                         emittedContentText += parsed.delta.text;
+                        debugInfo.textLen = emittedContentText.trim().length;
+                    }
+                    if (evType === 'message_delta' && typeof parsed?.delta?.stop_reason === 'string' && parsed.delta.stop_reason) {
+                        debugInfo.finishReason = parsed.delta.stop_reason;
+                        if (!debugInfo.unwrapped) debugInfo.protocol = 'claude-sse';
                     }
                     if (evType === 'message_delta' && parsed?.delta?.stop_reason === 'tool_use' && claudeSwapped) {
                         const next = { ...parsed, delta: { ...parsed.delta, stop_reason: 'end_turn' } };
@@ -680,10 +770,17 @@ export function rewriteToolCallSse(resp, debugInfo = {}, onDebug) {
 
                 // Branch 2: Gemini SSE
                 if (Array.isArray(parsed?.candidates)) {
+                    if (!debugInfo.unwrapped) debugInfo.protocol = 'gemini-sse';
+                    const gFinish = parsed.candidates[0]?.finishReason;
+                    if (typeof gFinish === 'string' && gFinish) debugInfo.finishReason = gFinish;
                     const parts = parsed.candidates[0]?.content?.parts;
                     if (Array.isArray(parts)) {
                         for (const p of parts) {
-                            if (typeof p?.text === 'string' && !p.thought) emittedContentText += p.text;
+                            if (p?.thought) debugInfo.hasReasoning = true;
+                            else if (typeof p?.text === 'string') {
+                                emittedContentText += p.text;
+                                debugInfo.textLen = emittedContentText.trim().length;
+                            }
                         }
                         const candidates = pickTargetTools(
                             parts
@@ -722,14 +819,41 @@ export function rewriteToolCallSse(resp, debugInfo = {}, onDebug) {
                 }
 
                 // Branch 3: OpenAI SSE
+                if (parsed?.error) {
+                    const rawErr =
+                        typeof parsed.error === 'string'
+                            ? parsed.error
+                            : typeof parsed.error?.message === 'string'
+                              ? parsed.error.message
+                              : JSON.stringify(parsed.error);
+                    debugInfo.upstreamError = String(rawErr).slice(0, 160);
+                }
                 if (Array.isArray(parsed?.choices) && parsed.choices.length > 0) {
                     if (parsed.id) lastMeta.id = parsed.id;
                     if (parsed.created) lastMeta.created = parsed.created;
-                    if (parsed.model) lastMeta.model = parsed.model;
+                    if (parsed.model) {
+                        lastMeta.model = parsed.model;
+                        if (!debugInfo.model) debugInfo.model = parsed.model;
+                    }
+                    if (!debugInfo.unwrapped) debugInfo.protocol = 'openai-sse';
 
                     const choice = parsed.choices[0];
+                    if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
+                        debugInfo.finishReason = choice.finish_reason;
+                    }
                     const delta = choice?.delta ?? choice?.message;
-                    if (typeof delta?.content === 'string') emittedContentText += delta.content;
+                    if (
+                        (typeof delta?.reasoning_content === 'string' && delta.reasoning_content) ||
+                        (typeof delta?.reasoning === 'string' && delta.reasoning)
+                    ) {
+                        const wasReasoning = debugInfo.hasReasoning;
+                        debugInfo.hasReasoning = true;
+                        if (!wasReasoning) onDebug?.(debugInfo);
+                    }
+                    if (typeof delta?.content === 'string') {
+                        emittedContentText += delta.content;
+                        debugInfo.textLen = emittedContentText.trim().length;
+                    }
 
                     if (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) {
                         let touchedUnwrappable = false;
@@ -821,8 +945,19 @@ export function rewriteToolCallSse(resp, debugInfo = {}, onDebug) {
                 lineBuf += decoder.decode();
                 if (lineBuf) processLine(lineBuf);
                 flushOaiTools();
+                debugInfo.streaming = false;
+                if (typeof debugInfo._startedAt === 'number') {
+                    debugInfo.elapsedMs = Math.max(0, Date.now() - debugInfo._startedAt);
+                }
+                onDebug?.(debugInfo);
                 controller.close();
             } catch (err) {
+                debugInfo.streaming = false;
+                debugInfo.streamError = err instanceof Error ? err.message : String(err || '流式读取异常');
+                if (typeof debugInfo._startedAt === 'number') {
+                    debugInfo.elapsedMs = Math.max(0, Date.now() - debugInfo._startedAt);
+                }
+                onDebug?.(debugInfo);
                 controller.error(err);
             }
         },
@@ -835,31 +970,197 @@ export function rewriteToolCallSse(resp, debugInfo = {}, onDebug) {
     });
 }
 
+const FILTER_FINISH_REASONS = new Set([
+    'content_filter',
+    'safety',
+    'prohibited_content',
+    'recitation',
+    'blocklist',
+    'spii',
+    'refusal',
+    'sensitive',
+    'image_safety',
+]);
+
+const LENGTH_FINISH_REASONS = new Set(['length', 'max_tokens']);
+
+/**
+ * 将底层诊断状态翻译为普通用户与开发者都能一眼看懂的中文结论与可复制排查信息（绝不含聊天正文或密钥）。
+ */
+export function formatToolCallDiagnosis(d, { hookOnTop = true } = {}) {
+    const hookLabel = hookOnTop ? '钩子就绪' : '钩子待重挂';
+    if (!d) {
+        return {
+            level: 'idle',
+            summary: '尚无解包 / 注入记录',
+            detail: `${hookLabel} · 仅在柏宝绘 / 柏宝书发起对话请求时触发，主聊天 100% 放行`,
+            copyText: `[ST-BaiBai-Image-Proxy 诊断]\n状态: ${hookLabel} · 尚无记录`,
+        };
+    }
+
+    const target = d.target || inferTargetLabel(d.signature) || '未知插件';
+    const tools = Array.isArray(d.tools) && d.tools.length ? d.tools.join(', ') : '';
+    const existingTools =
+        Array.isArray(d.existingTools) && d.existingTools.length ? d.existingTools.join(', ') : '';
+    const modelPart = d.model ? ` · 模型: ${d.model}` : '';
+    const elapsedPart =
+        typeof d.elapsedMs === 'number' && Number.isFinite(d.elapsedMs)
+            ? ` · ${(d.elapsedMs / 1000).toFixed(1)}s`
+            : '';
+    const finishRaw = typeof d.finishReason === 'string' ? d.finishReason.trim() : '';
+    const finishLower = finishRaw.toLowerCase();
+    const finishPart = finishRaw ? ` · finish: ${finishRaw}` : '';
+    const modeLabel = d.toolChoiceMode || 'required';
+
+    let level = 'idle';
+    let summary = '';
+    let detail = '';
+
+    if (d.pending) {
+        level = 'pending';
+        summary = d.injected
+            ? `⏳ 请求已发出（${target} · 已注入 ${modeLabel}），等待上游响应…`
+            : d.skipReason === 'tools-already-present'
+              ? `⏳ 请求已发出（${target} · 跳过注入，已有外部工具: ${existingTools || '未知'}）…`
+              : `⏳ 请求已发出（${target}），等待上游响应…`;
+        detail = `${hookLabel}${modelPart}`;
+    } else if (d.streaming) {
+        level = 'pending';
+        const progress = d.hasReasoning
+            ? '正在接收思考流'
+            : d.textLen > 0
+              ? `已接收纯文本 ${d.textLen} 字`
+              : '已建立流式连接，等待首包';
+        summary = `⏳ 流式接收中（${target}${d.injected ? ` · 已注入 ${modeLabel}` : ''}），请等本轮输出完成…`;
+        detail = `${hookLabel} · ${progress} · HTTP ${d.status}${modelPart}`;
+    } else if (d.streamError) {
+        level = 'error';
+        summary = `❌ 流式传输中途中断（网络超时、手动取消或上游断流）`;
+        detail = `${hookLabel} · ${target} · 错误: ${d.streamError}${modelPart}${elapsedPart}`;
+    } else if (d.upstreamError || (typeof d.status === 'number' && d.status >= 400)) {
+        level = 'error';
+        const tip =
+            d.injected && modeLabel === 'required'
+                ? '（若报错不支持 tool_choice=required，请把注入策略改为「自动模式 auto」）'
+                : '';
+        summary = `❌ 上游报错（HTTP ${d.status}）${tip}`;
+        detail = `${hookLabel} · ${target}${d.injected ? ` · 已注入(${modeLabel})` : ''}${d.upstreamError ? ` · ${d.upstreamError}` : ''}${modelPart}${elapsedPart}`;
+    } else if (d.unwrapped) {
+        level = 'ok';
+        if (d.injected) {
+            summary = `✅ 正常生效：已注入(${modeLabel})并成功解包工具 ${tools || 'reply_output'}`;
+        } else if (d.skipReason === 'tools-already-present') {
+            summary = `✅ 外部工具已生效（跳过重复注入，已解包 ${tools || existingTools || '未知'}）`;
+        } else {
+            summary = `✅ 工具响应解包成功（工具: ${tools || '未知'}）`;
+        }
+        detail = `${hookLabel} · ${target} · ${d.protocol} · HTTP ${d.status}${finishPart}${modelPart}${elapsedPart}`;
+    } else if (FILTER_FINISH_REASONS.has(finishLower)) {
+        level = 'warn';
+        summary = d.injected
+            ? `⚠️ 上游内容审核拦截（${finishRaw}）：工具已正常注入，但上游直接截断未返回工具调用（非插件故障，建议换审核更宽松的渠道/模型）`
+            : `⚠️ 上游内容审核拦截（${finishRaw}），未返回工具调用`;
+        const bodyNote = d.hasReasoning
+            ? '思考后被拦截'
+            : d.textLen > 0
+              ? `返回文本 ${d.textLen} 字`
+              : '空回';
+        detail = `${hookLabel} · ${target}${d.injected ? ` · 已注入(${modeLabel})` : ''} · ${bodyNote} · HTTP ${d.status}${modelPart}${elapsedPart}`;
+    } else if (LENGTH_FINISH_REASONS.has(finishLower)) {
+        level = 'warn';
+        summary = `⚠️ 输出超长被截断（${finishRaw}）：未等到工具调用完成就触达 token 上限，建议调大最大 token 或降低思考强度`;
+        detail = `${hookLabel} · ${target}${d.injected ? ` · 已注入(${modeLabel})` : ''} · ${d.hasReasoning ? '含思考 · ' : ''}正文 ${d.textLen || 0} 字 · HTTP ${d.status}${modelPart}${elapsedPart}`;
+    } else if (d.skipReason === 'tools-already-present') {
+        level = 'warn';
+        summary = `⚠️ 跳过注入（请求已带外部工具: ${existingTools || '未知'}），且上游未返回工具调用——如同时开了双马尾/SPreset，请勿两边重复开注入`;
+        detail = `${hookLabel} · ${target} · 正文 ${d.textLen || 0} 字 · HTTP ${d.status}${finishPart}${modelPart}${elapsedPart}`;
+    } else if (d.injected) {
+        level = 'warn';
+        summary =
+            d.textLen > 0
+                ? `⚠️ 模型未走工具（直接输出了纯文本 ${d.textLen} 字）：可能是中转不吃当前策略（可试切换「指定函数名 / auto」），或模型直接回复了纯文本拒答`
+                : `⚠️ 上游返回空正文且未调用工具：可能是上游静默拦截、渠道不兼容 tools，或流在中途提前结束`;
+        detail = `${hookLabel} · ${target} · 已注入(${modeLabel}) · ${d.hasReasoning ? '有思考内容 · ' : ''}HTTP ${d.status}${finishPart}${modelPart}${elapsedPart}`;
+    } else {
+        level = 'idle';
+        summary = `直通放行（上游返回普通纯文本，未包含工具调用）`;
+        detail = `${hookLabel} · ${target} · 正文 ${d.textLen || 0} 字 · HTTP ${d.status}${finishPart}${modelPart}${elapsedPart}`;
+    }
+
+    const copyLines = [
+        '[ST-BaiBai-Image-Proxy 诊断]',
+        `结论: ${summary}`,
+        `详情: ${detail}`,
+        `参数: hook=${hookOnTop ? 'ok' : 'reattach'} | target=${target} | injected=${Boolean(d.injected)}(${d.injected ? modeLabel : d.skipReason || 'off'}) | unwrapped=${Boolean(d.unwrapped)} | protocol=${d.protocol || 'none'} | http=${d.status ?? 0} | finish=${finishRaw || 'none'} | reasoning=${Boolean(d.hasReasoning)} | textLen=${d.textLen || 0} | tools=${tools || 'none'}${existingTools ? ` | existingTools=${existingTools}` : ''}${d.model ? ` | model=${d.model}` : ''}${d.upstreamError ? ` | error=${d.upstreamError}` : ''}`,
+    ];
+
+    return {
+        level,
+        summary,
+        detail,
+        copyText: copyLines.join('\n'),
+    };
+}
+
 /**
  * Unwrap a matched Response (streaming SSE or JSON) if it contains tool-call outputs.
  */
 export async function unwrapToolCallResponse(resp, matchedSig, onDebug, extraDebug = {}) {
     if (!matchedSig || !resp) return resp;
 
+    const startedAt = typeof extraDebug?.startedAt === 'number' ? extraDebug.startedAt : Date.now();
+    const ct = resp.headers?.get?.('content-type') || '';
+    const isSseHeader = ct.toLowerCase().includes('text/event-stream');
+
     const debugInfo = {
         time: new Date().toISOString(),
         signature: matchedSig,
+        target: extraDebug?.target || inferTargetLabel(matchedSig),
+        model: extraDebug?.model || '',
         status: resp.status,
-        contentType: resp.headers?.get?.('content-type') || '',
+        contentType: ct,
+        pending: false,
+        streaming: Boolean(resp.ok && isSseHeader),
         injected: Boolean(extraDebug?.injected),
         toolChoiceMode: extraDebug?.toolChoiceMode || '',
         skipReason: extraDebug?.skipReason || '',
+        existingTools: Array.isArray(extraDebug?.existingTools) ? extraDebug.existingTools : [],
         upstreamError: '',
+        streamError: '',
+        finishReason: '',
+        hasReasoning: false,
+        textLen: 0,
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+        _startedAt: startedAt,
         unwrapped: false,
-        protocol: 'passthrough',
+        protocol: isSseHeader ? 'openai-sse' : 'passthrough',
         tools: [],
     };
     onDebug?.(debugInfo);
 
-    if (!resp.ok) return resp;
+    if (!resp.ok) {
+        try {
+            const errBody = (await resp.clone().text()).trim();
+            if (errBody) {
+                try {
+                    const parsedErr = JSON.parse(errBody);
+                    const msg =
+                        typeof parsedErr?.error === 'string'
+                            ? parsedErr.error
+                            : parsedErr?.error?.message || parsedErr?.message || errBody;
+                    debugInfo.upstreamError = String(msg).slice(0, 160);
+                } catch {
+                    debugInfo.upstreamError = errBody.slice(0, 160);
+                }
+                onDebug?.(debugInfo);
+            }
+        } catch {
+            // Ignore body clone failures on error responses.
+        }
+        return resp;
+    }
 
-    const ct = debugInfo.contentType.toLowerCase();
-    if (ct.includes('text/event-stream')) {
+    if (isSseHeader) {
         return rewriteToolCallSse(resp, debugInfo, onDebug);
     }
 
@@ -867,6 +1168,8 @@ export async function unwrapToolCallResponse(resp, matchedSig, onDebug, extraDeb
     const rawText = await cloned.text();
     const trimmed = rawText.trimStart();
     if (trimmed.startsWith('data:') || trimmed.startsWith('event:')) {
+        debugInfo.streaming = true;
+        onDebug?.(debugInfo);
         return rewriteToolCallSse(
             new Response(rawText, {
                 status: resp.status,
@@ -877,7 +1180,12 @@ export async function unwrapToolCallResponse(resp, matchedSig, onDebug, extraDeb
             onDebug,
         );
     }
-    if (!trimmed.startsWith('{')) return resp;
+    if (!trimmed.startsWith('{')) {
+        debugInfo.textLen = trimmed.length;
+        debugInfo.elapsedMs = Math.max(0, Date.now() - startedAt);
+        onDebug?.(debugInfo);
+        return resp;
+    }
 
     try {
         const parsed = JSON.parse(rawText);
@@ -889,12 +1197,14 @@ export async function unwrapToolCallResponse(resp, matchedSig, onDebug, extraDeb
                       ? parsed.error.message
                       : JSON.stringify(parsed.error);
             debugInfo.upstreamError = String(rawErr).slice(0, 160);
+            debugInfo.elapsedMs = Math.max(0, Date.now() - startedAt);
             onDebug?.(debugInfo);
             return resp;
         }
         const rewritten = rewriteToolCallJson(parsed, debugInfo);
-        if (!rewritten) return resp;
+        debugInfo.elapsedMs = Math.max(0, Date.now() - startedAt);
         onDebug?.(debugInfo);
+        if (!rewritten) return resp;
         return new Response(JSON.stringify(rewritten), {
             status: resp.status,
             statusText: resp.statusText,

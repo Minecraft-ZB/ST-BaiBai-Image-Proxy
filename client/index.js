@@ -7,6 +7,7 @@ import {
     mergeClientPrefs,
     PROXY_PREFIX,
 } from './bridge.js';
+import { formatToolCallDiagnosis } from './toolcallUnwrap.js';
 
 const MODULE_KEY = 'st_image_proxy';
 const PREFS_STORAGE_KEY = 'st_image_proxy.prefs.v2';
@@ -421,37 +422,20 @@ function initBrowserPlugin() {
     }
 
     function renderToolCallDebug() {
-        const el = document.getElementById('stip_toolcall_debug');
-        if (!el) return;
-        const hookStatus = fetchManager?.isOnTop?.() ? '钩子就绪' : '钩子待重挂';
-        const d = state.lastToolCallDebug;
-        if (!d) {
-            el.textContent = `状态：${hookStatus} · 尚无解包/注入记录（仅在柏宝绘/柏宝书发起对话请求时触发，主聊天 100% 放行）`;
-            return;
+        const box = document.getElementById('stip_toolcall_debug_box');
+        const sumEl = document.getElementById('stip_toolcall_summary');
+        const detailEl = document.getElementById('stip_toolcall_debug');
+        if (!sumEl || !detailEl) return;
+
+        const diag = formatToolCallDiagnosis(state.lastToolCallDebug, {
+            hookOnTop: Boolean(fetchManager?.isOnTop?.()),
+        });
+        state.lastToolCallCopyText = diag.copyText;
+        sumEl.textContent = diag.summary;
+        detailEl.textContent = diag.detail;
+        if (box) {
+            box.className = `stip-diag-box stip-diag-${diag.level}`;
         }
-        const tools = Array.isArray(d.tools) && d.tools.length ? d.tools.join(', ') : '无工具调用';
-        if (d.pending) {
-            const p = d.injected
-                ? `已注入(${d.toolChoiceMode || 'required'})`
-                : d.skipReason === 'tools-already-present'
-                  ? '跳过注入(已有 tools)'
-                  : '放行中';
-            el.textContent = `请求进行中：${p} · 工具: ${tools} · 等待上游返回…`;
-            return;
-        }
-        const outcome = d.unwrapped
-            ? '已解包'
-            : d.upstreamError
-              ? `上游报错(${d.upstreamError})`
-              : d.injected && d.status >= 400
-                ? '请求失败（中转不支持时请改用 auto）'
-                : '直通';
-        const prefix = d.injected
-            ? `已注入(${d.toolChoiceMode || 'required'}) + ${outcome}`
-            : d.skipReason === 'tools-already-present'
-              ? `跳过注入(已有 tools) + ${outcome}`
-              : outcome;
-        el.textContent = `最近记录(${hookStatus})：${prefix} · ${d.protocol} · 工具: ${tools} · HTTP ${d.status}`;
     }
 
     function syncToolCallControlStates() {
@@ -683,7 +667,13 @@ function initBrowserPlugin() {
                                 </select>
                             </div>
                         </div>
-                        <small id="stip_toolcall_debug" class="stip-hint"></small>
+                        <div id="stip_toolcall_debug_box" class="stip-diag-box stip-diag-idle">
+                            <div class="stip-diag-head">
+                                <span id="stip_toolcall_summary" class="stip-diag-summary">尚无解包 / 注入记录</span>
+                                <button id="stip_copy_toolcall_debug" type="button" class="menu_button stip-btn-sm">复制诊断</button>
+                            </div>
+                            <small id="stip_toolcall_debug" class="stip-diag-detail"></small>
+                        </div>
                     </div>
 
                     <div class="stip-section">
@@ -804,6 +794,20 @@ function initBrowserPlugin() {
         document.getElementById('stip_recheck_btn')?.addEventListener('click', () => {
             ensureBridgeTop();
             void checkServerHealth(true);
+        });
+
+        document.getElementById('stip_copy_toolcall_debug')?.addEventListener('click', async () => {
+            const text =
+                state.lastToolCallCopyText ||
+                formatToolCallDiagnosis(state.lastToolCallDebug, {
+                    hookOnTop: Boolean(fetchManager?.isOnTop?.()),
+                }).copyText;
+            try {
+                await navigator.clipboard.writeText(text);
+                notify('success', '诊断信息已复制（不含聊天正文与密钥）');
+            } catch {
+                window.prompt('请手动复制诊断信息：', text);
+            }
         });
 
         document.getElementById('stip_save_proxy')?.addEventListener('click', () => {
